@@ -235,7 +235,7 @@ Supports JSON and YAML specs. Auto-resolves `$ref`s. Specs refresh weekly via cr
 
 ## How auth works
 
-Your API keys never touch our servers. You pass credentials via the `x-api-key` header on each MCP request. The server injects them into the outbound API call and drops them immediately. Nothing is stored.
+Run it locally and your keys never leave your machine. On the hosted endpoint, you pass credentials via the `x-api-key` header on each MCP request. The server holds them in memory only to make the API call you asked for, then drops them. They're never stored, and our code never logs them.
 
 ```
 User → x-api-key: sk_live_xxx → codemode server → Authorization: Bearer sk_live_xxx → Stripe API
@@ -269,6 +269,16 @@ User → x-api-key: sk_live_xxx → codemode server → Authorization: Bearer sk
 │  Weekly auto-refresh via cron               │
 └─────────────────────────────────────────────┘
 ```
+
+---
+
+## Privacy
+
+- **Local (npm):** nothing is sent to us. Requests go from your machine straight to the API.
+- **Hosted endpoint:** processes your MCP requests, the code your agent submits and your credential (in memory, only to run the call). Requests are rate-limited by IP. Cloudflare keeps request logs briefly. Public API specs are cached.
+- **Website:** cookieless Umami analytics; fonts from Google Fonts.
+
+Full policy: [cm.deeflect.com/privacy.html](https://cm.deeflect.com/privacy.html). Questions: open a GitHub issue.
 
 ---
 

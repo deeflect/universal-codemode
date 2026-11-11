@@ -654,7 +654,7 @@ universal-codemode-mcp serve --spec github</pre>
     </div>
 
     <p style="margin-top: 1.5rem; font-size: 0.875rem; color: var(--muted);">
-      Your API keys never touch our servers. Credentials are injected into outbound calls and discarded immediately.
+      Run it locally and your keys never leave your machine. On the hosted endpoint, keys pass through the server only to make the API call you asked for. They're never stored, and our code never logs them.
     </p>
   </div>
 </section>
