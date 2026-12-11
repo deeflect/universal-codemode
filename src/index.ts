@@ -4,13 +4,16 @@ import { createMcpServer } from "./mcp";
 import { ingestSpec, refreshCatalogEntry } from "./spec";
 import type { ApiMetadata, Env, ProcessedSpec, RegisterPayload } from "./types";
 import { LANDING_HTML } from "./landing";
+import { requireAdmin } from "./admin";
+
+export { requireAdmin };
 import { OG_IMAGE_B64 } from "./og-image";
 
 type Ctx = { Bindings: Env };
 
-async function loadApi(env: Env, apiId: string): Promise<{ spec: ProcessedSpec; rawSpecText: string; meta: ApiMetadata }> {
+async function loadApi(env: Env, apiId: string): Promise<{ spec: ProcessedSpec; rawSpecText: string; meta: ApiMetadata } | null> {
   const metaRaw = await env.SPEC_CACHE.get(`api:${apiId}:meta`);
-  if (!metaRaw) throw new Error(`Unknown apiId '${apiId}'. Register it via POST /register first.`);
+  if (!metaRaw) return null;
   const meta = JSON.parse(metaRaw) as ApiMetadata;
   const obj = await env.SPEC_BUCKET.get(meta.objectKey);
   if (!obj) throw new Error(`Spec object missing for ${apiId}`);
@@ -18,10 +21,6 @@ async function loadApi(env: Env, apiId: string): Promise<{ spec: ProcessedSpec; 
   return { meta, rawSpecText, spec: JSON.parse(rawSpecText) as ProcessedSpec };
 }
 
-function requireAdmin(request: Request, env: Env): boolean {
-  const auth = request.headers.get("authorization") ?? "";
-  return auth === `Bearer ${env.ADMIN_TOKEN}`;
-}
 
 async function listApis(env: Env): Promise<ApiMetadata[]> {
   const list = JSON.parse((await env.SPEC_CACHE.get("apis:list")) ?? "[]") as string[];
@@ -126,7 +125,9 @@ app.post("/mcp", async (c) => {
     if (count > 100) return c.json({ error: "Rate limit exceeded" }, 429);
   }
 
-  const { spec, rawSpecText, meta } = await loadApi(c.env, apiId);
+  const loaded = await loadApi(c.env, apiId);
+  if (!loaded) return c.json({ error: `Unknown api_id '${apiId}'. See GET /apis for the list.` }, 404);
+  const { spec, rawSpecText, meta } = loaded;
 
   const authValue = c.req.header("x-api-key") ?? c.req.header("authorization");
   if (!authValue) return c.json({ error: "Missing user API credential: send x-api-key (raw token) or Authorization (full value)" }, 401);

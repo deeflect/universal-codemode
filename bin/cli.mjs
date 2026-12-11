@@ -5,6 +5,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { createCodeTool } from "@cloudflare/codemode/ai";
 import { z } from "zod";
+import { makeLocalRequest } from "./request.mjs";
 
 const ROOT = path.join(process.cwd(), ".ucmcp");
 const SPECS = path.join(ROOT, "specs");
@@ -120,54 +121,7 @@ async function serve(specName) {
           contentType: z.string().optional(),
           rawBody: z.boolean().optional(),
         }),
-        execute: async (options = {}) => {
-          let method = options.method;
-          let p = options.path;
-          if (options.operationId) {
-            const op = spec.operationMap[options.operationId];
-            if (!op) throw new Error(`Unknown operationId: ${options.operationId}`);
-            method = op.method.toUpperCase();
-            p = op.path;
-          }
-          if (!method || !p) throw new Error("Provide operationId or method+path");
-
-          if (options.pathParams) {
-            for (const [k, v] of Object.entries(options.pathParams)) {
-              p = p.replace("{" + k + "}", encodeURIComponent(String(v)));
-            }
-          }
-
-          const u = new URL(spec.baseUrl + p);
-          if (options.query) {
-            for (const [k, v] of Object.entries(options.query)) {
-              if (v !== undefined) u.searchParams.set(k, String(v));
-            }
-          }
-
-          const headers = new Headers(options.headers || {});
-          if (authValue) headers.set(authHeader, `${authPrefix}${authValue}`.trim());
-
-          let body;
-          if (options.rawBody) body = options.body;
-          else if (options.body !== undefined) {
-            headers.set("content-type", options.contentType || "application/json");
-            body = JSON.stringify(options.body);
-          }
-
-          const resp = await fetch(u, { method, headers, body });
-          const text = await resp.text();
-          const contentType = resp.headers.get("content-type") || "";
-          const parsed = contentType.includes("json")
-            ? (() => {
-                try {
-                  return JSON.parse(text);
-                } catch {
-                  return text;
-                }
-              })()
-            : text;
-          return { status: resp.status, ok: resp.ok, headers: Object.fromEntries(resp.headers.entries()), data: parsed };
-        },
+        execute: makeLocalRequest(spec, { authHeader, authPrefix, authValue }),
       },
     },
     description: "Execute requests against local configured API using codemode.request(...)",
