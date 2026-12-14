@@ -55,7 +55,6 @@ function withLogsAndWarnings(base: string, logs?: string[], warnings?: string[])
 
 export function createMcpServer(
   env: Env,
-  ctx: ExecutionContext,
   spec: ProcessedSpec,
   _rawSpecText: string,
   meta: ApiMetadata,
@@ -63,7 +62,7 @@ export function createMcpServer(
 ): McpServer {
   const server = new McpServer({ name: `universal-codemode-${meta.apiId}`, version: "0.1.0" });
   const searchExecutor = createSearchExecutor(env);
-  const executeExecutor = createExecuteExecutor(env, ctx);
+  const executeExecutor = createExecuteExecutor(env);
   const maxChars = Number(env.MAX_RESPONSE_CHARS ?? "40000");
   const maxReq = Number(env.MAX_EXECUTE_REQUESTS ?? "20");
 

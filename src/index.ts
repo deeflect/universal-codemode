@@ -131,7 +131,7 @@ app.post("/mcp", async (c) => {
   const authValue = c.req.header("x-api-key") ?? c.req.header("authorization");
   if (!authValue) return c.json({ error: "Missing user API credential: send x-api-key (raw token) or Authorization (full value)" }, 401);
 
-  const server = createMcpServer(c.env, c.executionCtx, spec, rawSpecText, meta, authValue);
+  const server = createMcpServer(c.env, spec, rawSpecText, meta, authValue);
   const transport = new WebStandardStreamableHTTPServerTransport({
     sessionIdGenerator: undefined,
     enableJsonResponse: true,

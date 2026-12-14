@@ -8,10 +8,10 @@
     "universal-codemode-mcp": "./bin/cli.mjs"
   },
   "scripts": {
-    "dev": "wrangler dev",
-    "deploy": "wrangler deploy",
+    "dev": "cf dev",
+    "deploy": "cf deploy",
     "typecheck": "tsc --noEmit",
-    "types": "wrangler types",
+    "types": "cf workers types",
     "test": "vitest run",
     "check": "npm run typecheck && npm run test",
     "register": "node scripts/register.mjs",
@@ -31,12 +31,13 @@
   },
   "devDependencies": {
     "@cloudflare/vitest-pool-workers": "^0.12.11",
-    "@cloudflare/workers-types": "^4.20260227.0",
+    "@cloudflare/workers-types": "^5.20261209.1",
     "@types/js-yaml": "^4.0.9",
     "@types/node": "^25.0.6",
+    "cf": "1.1.0",
     "typescript": "^5.7.0",
     "vitest": "3.2",
-    "wrangler": "^4.64.0"
+    "wrangler": "4.170.0"
   },
   "author": "Dee <dee@deeflect.com> (https://deeflect.com)",
   "repository": {

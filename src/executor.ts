@@ -63,7 +63,7 @@ export function createSearchExecutor(env: Env): Executor {
   return new NodeExecutor(10000);
 }
 
-export function createExecuteExecutor(env: Env, _ctx: ExecutionContext): Executor {
+export function createExecuteExecutor(env: Env): Executor {
   if (env.LOADER) {
     return new DynamicWorkerExecutor({ loader: env.LOADER, timeout: 10000, globalOutbound: null });
   }
