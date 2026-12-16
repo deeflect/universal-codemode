@@ -1,56 +1,155 @@
 import { Hono } from "hono";
-import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
-import { createMcpServer } from "./mcp";
-import { ingestSpec, refreshCatalogEntry } from "./spec";
-import type { ApiMetadata, Env, ProcessedSpec, RegisterPayload } from "./types";
-import { LANDING_HTML } from "./landing";
-import { OG_IMAGE_B64 } from "./og-image";
+import { createMcpHandler } from "@modelcontextprotocol/server";
+import { createWorkerExecutor } from "./executor.js";
+import { createMcpServer, SERVER_VERSION } from "./mcp.js";
+import { ingestSpec, refreshCatalogEntry, validateApiId } from "./spec.js";
+import type { ApiMetadata, AuthCredential, Env, ProcessedSpec, RegisterPayload } from "./types.js";
+import { LANDING_HTML } from "./landing.js";
+import { OG_IMAGE_B64 } from "./og-image.js";
 
 type Ctx = { Bindings: Env };
 
-async function loadApi(env: Env, apiId: string): Promise<{ spec: ProcessedSpec; rawSpecText: string; meta: ApiMetadata }> {
-  const metaRaw = await env.SPEC_CACHE.get(`api:${apiId}:meta`);
-  if (!metaRaw) throw new Error(`Unknown apiId '${apiId}'. Register it via POST /register first.`);
-  const meta = JSON.parse(metaRaw) as ApiMetadata;
-  const obj = await env.SPEC_BUCKET.get(meta.objectKey);
-  if (!obj) throw new Error(`Spec object missing for ${apiId}`);
-  const rawSpecText = await obj.text();
-  return { meta, rawSpecText, spec: JSON.parse(rawSpecText) as ProcessedSpec };
+const SPEC_CACHE_MAX_ENTRIES = 16;
+const isolateSpecCache = new Map<string, ProcessedSpec>();
+
+// In-isolate rate-limit fallback (used only when Cloudflare RateLimit binding is not configured).
+// Zero KV writes; bounded map to avoid memory growth.
+const FALLBACK_RL_WINDOW_MS = 60_000;
+const FALLBACK_RL_MAX = 100;
+const FALLBACK_RL_MAX_KEYS = 2_000;
+const isolateRateBuckets = new Map<string, { window: number; count: number }>();
+
+function checkIsolateRateLimit(ip: string): boolean {
+  const window = Math.floor(Date.now() / FALLBACK_RL_WINDOW_MS);
+  const existing = isolateRateBuckets.get(ip);
+  if (!existing || existing.window !== window) {
+    if (isolateRateBuckets.size >= FALLBACK_RL_MAX_KEYS) isolateRateBuckets.clear();
+    isolateRateBuckets.set(ip, { window, count: 1 });
+    return true;
+  }
+  existing.count++;
+  return existing.count <= FALLBACK_RL_MAX;
 }
 
-function requireAdmin(request: Request, env: Env): boolean {
+class ApiNotFoundError extends Error {}
+
+async function loadApi(env: Env, apiId: string): Promise<{ spec: ProcessedSpec; meta: ApiMetadata }> {
+  const metaRaw = await env.SPEC_CACHE.get(`api:${apiId}:meta`);
+  if (!metaRaw) throw new ApiNotFoundError(`Unknown apiId '${apiId}'. Register it via POST /register first.`);
+  const meta = JSON.parse(metaRaw) as ApiMetadata;
+
+  const cacheKey = `${apiId}:${meta.specHash ?? meta.objectKey}`;
+  const cached = isolateSpecCache.get(cacheKey);
+  if (cached) {
+    // Refresh LRU order.
+    isolateSpecCache.delete(cacheKey);
+    isolateSpecCache.set(cacheKey, cached);
+    return { meta, spec: cached };
+  }
+
+  const obj = await env.SPEC_BUCKET.get(meta.objectKey);
+  if (!obj) throw new ApiNotFoundError(`Spec object missing for '${apiId}'`);
+  const spec = JSON.parse(await obj.text()) as ProcessedSpec;
+
+  if (isolateSpecCache.size >= SPEC_CACHE_MAX_ENTRIES) {
+    const oldestKey = isolateSpecCache.keys().next().value;
+    if (oldestKey !== undefined) isolateSpecCache.delete(oldestKey);
+  }
+  isolateSpecCache.set(cacheKey, spec);
+
+  return { meta, spec };
+}
+
+async function sha256Bytes(value: string): Promise<Uint8Array> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+  return new Uint8Array(digest);
+}
+
+async function requireAdmin(request: Request, env: Env): Promise<boolean> {
+  if (!env.ADMIN_TOKEN || env.ADMIN_TOKEN.trim().length === 0) return false;
   const auth = request.headers.get("authorization") ?? "";
-  return auth === `Bearer ${env.ADMIN_TOKEN}`;
+  const expected = `Bearer ${env.ADMIN_TOKEN}`;
+  const [a, b] = await Promise.all([sha256Bytes(auth), sha256Bytes(expected)]);
+  // Constant-time comparison on fixed 32-byte SHA-256 digests prevents timing & length leaks.
+  const subtle = crypto.subtle as SubtleCrypto & {
+    timingSafeEqual?: (left: ArrayBufferView, right: ArrayBufferView) => boolean;
+  };
+  if (typeof subtle.timingSafeEqual === "function") {
+    return subtle.timingSafeEqual(a, b);
+  }
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
+  return diff === 0;
 }
 
 async function listApis(env: Env): Promise<ApiMetadata[]> {
-  const list = JSON.parse((await env.SPEC_CACHE.get("apis:list")) ?? "[]") as string[];
+  const keys: string[] = [];
+  let cursor: string | undefined;
+  do {
+    const page = await env.SPEC_CACHE.list({ prefix: "api:", cursor });
+    for (const k of page.keys) {
+      if (k.name.endsWith(":meta")) keys.push(k.name);
+    }
+    cursor = page.list_complete ? undefined : page.cursor;
+  } while (cursor);
+
   const apis = await Promise.all(
-    list.map(async (id) => {
-      const raw = await env.SPEC_CACHE.get(`api:${id}:meta`);
+    keys.map(async (key) => {
+      const raw = await env.SPEC_CACHE.get(key);
       return raw ? (JSON.parse(raw) as ApiMetadata) : null;
     })
   );
-  return apis.filter(Boolean) as ApiMetadata[];
+  return (apis.filter(Boolean) as ApiMetadata[]).sort((a, b) => a.apiId.localeCompare(b.apiId));
 }
 
-// Landing page served from src/landing.ts
+function extractAuthCredential(request: Request): AuthCredential {
+  const apiKey = request.headers.get("x-api-key");
+  if (apiKey !== null && apiKey.trim().length > 0) {
+    return { kind: "api-key", value: apiKey.trim() };
+  }
+  const authorization = request.headers.get("authorization");
+  if (authorization !== null && authorization.trim().length > 0) {
+    return { kind: "authorization", value: authorization.trim() };
+  }
+  return null;
+}
 
-const app = new Hono<Ctx>();
+function withCorsHeaders(response: Response): Response {
+  const headers = new Headers(response.headers);
+  headers.set("access-control-allow-origin", "*");
+  headers.set("access-control-allow-methods", "GET, POST, DELETE, OPTIONS");
+  headers.set(
+    "access-control-allow-headers",
+    "content-type, accept, authorization, x-api-key, x-api-id, mcp-protocol-version, mcp-session-id, last-event-id"
+  );
+  headers.set("access-control-expose-headers", "mcp-session-id, mcp-protocol-version");
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
 
-app.get("/", (c) => {
-  return c.html(LANDING_HTML);
-});
+export const app = new Hono<Ctx>();
 
-app.get("/og.jpg", (c) => {
+app.get("/", (c) => c.html(LANDING_HTML));
+
+app.get("/og.jpg", () => {
   const bytes = Uint8Array.from(atob(OG_IMAGE_B64), (ch) => ch.charCodeAt(0));
   return new Response(bytes, { headers: { "content-type": "image/jpeg", "cache-control": "public, max-age=86400" } });
 });
 
-app.get("/health", (c) => c.json({ ok: true, service: "universal-codemode-mcp" }));
+app.get("/health", (c) =>
+  c.json({
+    ok: true,
+    service: "universal-codemode-mcp",
+    version: SERVER_VERSION,
+    protocol: "2026-07-28",
+  })
+);
 
 app.post("/register", async (c) => {
-  if (!requireAdmin(c.req.raw, c.env)) return c.json({ error: "unauthorized" }, 401);
+  if (!(await requireAdmin(c.req.raw, c.env))) return c.json({ error: "unauthorized" }, 401);
 
   try {
     const payload = (await c.req.json()) as RegisterPayload;
@@ -58,18 +157,20 @@ app.post("/register", async (c) => {
 
     await Promise.all([
       c.env.SPEC_BUCKET.put(metadata.objectKey, processedText, {
-        httpMetadata: { contentType: "application/json" }
+        httpMetadata: { contentType: "application/json" },
       }),
       c.env.SPEC_CACHE.put(`api:${payload.apiId}:meta`, JSON.stringify(metadata)),
-      c.env.SPEC_CACHE.put(
-        "apis:list",
-        JSON.stringify(Array.from(new Set([...(JSON.parse((await c.env.SPEC_CACHE.get("apis:list")) ?? "[]") as string[]), payload.apiId])))
-      )
     ]);
 
     return c.json({
       ok: true,
-      api: { id: metadata.apiId, title: metadata.title, version: metadata.version, baseUrl: metadata.baseUrl, warnings: metadata.warnings ?? [] }
+      api: {
+        id: metadata.apiId,
+        title: metadata.title,
+        version: metadata.version,
+        baseUrl: metadata.baseUrl,
+        warnings: metadata.warnings ?? [],
+      },
     });
   } catch (err) {
     return c.json({ error: err instanceof Error ? err.message : "Unknown error" }, 400);
@@ -78,31 +179,43 @@ app.post("/register", async (c) => {
 
 // Accept pre-processed specs directly (for bulk seeding)
 app.post("/register-processed", async (c) => {
-  if (!requireAdmin(c.req.raw, c.env)) return c.json({ error: "unauthorized" }, 401);
+  if (!(await requireAdmin(c.req.raw, c.env))) return c.json({ error: "unauthorized" }, 401);
+
   try {
-    const body = (await c.req.json()) as { spec: ProcessedSpec; auth?: { headerName?: string; prefix?: string } };
+    const body = (await c.req.json()) as {
+      spec: ProcessedSpec;
+      auth?: { headerName?: string; prefix?: string; optional?: boolean };
+    };
     const spec = body.spec;
-    if (!spec.apiId || !spec.baseUrl || !spec.operations) return c.json({ error: "Invalid processed spec" }, 400);
+    if (!spec || !spec.apiId || !spec.baseUrl || !Array.isArray(spec.operations)) {
+      return c.json({ error: "Invalid processed spec" }, 400);
+    }
+    validateApiId(spec.apiId);
+    const parsedBase = new URL(spec.baseUrl);
+
+    const text = JSON.stringify(spec);
+    const hashBytes = await sha256Bytes(text);
+    const specHash = [...hashBytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+
     const meta: ApiMetadata = {
       apiId: spec.apiId,
       title: spec.title || spec.apiId,
       version: spec.version || "1.0",
-      baseUrl: spec.baseUrl,
-      allowedHosts: spec.allowedHosts || [new URL(spec.baseUrl).hostname],
-      authHeaderName: body.auth?.headerName || "authorization",
-      authPrefix: body.auth?.prefix || "Bearer ",
-      objectKey: `specs/${spec.apiId}.json`,
+      baseUrl: parsedBase.toString().replace(/\/$/, ""),
+      allowedHosts: (spec.allowedHosts?.length ? spec.allowedHosts : [parsedBase.hostname]).map((h) => h.toLowerCase()),
+      authHeaderName: body.auth?.headerName ?? "authorization",
+      authPrefix: body.auth?.prefix ?? "Bearer ",
+      authOptional: body.auth?.optional,
+      objectKey: `apis/${spec.apiId}/spec.json`,
+      specHash,
       endpointCount: spec.operations.length,
     };
-    const text = JSON.stringify(spec);
+
     await Promise.all([
       c.env.SPEC_BUCKET.put(meta.objectKey, text, { httpMetadata: { contentType: "application/json" } }),
       c.env.SPEC_CACHE.put(`api:${spec.apiId}:meta`, JSON.stringify(meta)),
-      c.env.SPEC_CACHE.put(
-        "apis:list",
-        JSON.stringify(Array.from(new Set([...(JSON.parse((await c.env.SPEC_CACHE.get("apis:list")) ?? "[]") as string[]), spec.apiId])))
-      ),
     ]);
+
     return c.json({ ok: true, api: { id: meta.apiId, title: meta.title, endpoints: meta.endpointCount } });
   } catch (err) {
     return c.json({ error: err instanceof Error ? err.message : "Unknown error" }, 400);
@@ -111,36 +224,57 @@ app.post("/register-processed", async (c) => {
 
 app.get("/apis", async (c) => c.json({ apis: await listApis(c.env) }));
 
-app.post("/mcp", async (c) => {
+app.options("/mcp", () => withCorsHeaders(new Response(null, { status: 204 })));
+
+app.all("/mcp", async (c) => {
   const apiId = c.req.query("api_id") || c.req.header("x-api-id");
-  if (!apiId) return c.json({ error: "Missing api_id (query) or x-api-id header" }, 400);
+  if (!apiId) {
+    return withCorsHeaders(c.json({ error: "Missing api_id (query) or x-api-id header" }, 400));
+  }
 
   const ip = c.req.header("cf-connecting-ip") ?? "unknown";
   if (c.env.MCP_RATE_LIMIT) {
     const rate = await c.env.MCP_RATE_LIMIT.limit({ key: ip });
-    if (!rate.success) return c.json({ error: "Rate limit exceeded" }, 429);
-  } else {
-    const key = `rl:${ip}:${Math.floor(Date.now() / 60000)}`;
-    const count = Number((await c.env.SPEC_CACHE.get(key)) ?? "0") + 1;
-    await c.env.SPEC_CACHE.put(key, String(count), { expirationTtl: 70 });
-    if (count > 100) return c.json({ error: "Rate limit exceeded" }, 429);
+    if (!rate.success) return withCorsHeaders(c.json({ error: "Rate limit exceeded" }, 429));
+  } else if (!checkIsolateRateLimit(ip)) {
+    return withCorsHeaders(c.json({ error: "Rate limit exceeded" }, 429));
   }
 
-  const { spec, rawSpecText, meta } = await loadApi(c.env, apiId);
+  let loaded: { spec: ProcessedSpec; meta: ApiMetadata };
+  try {
+    loaded = await loadApi(c.env, apiId);
+  } catch (err) {
+    if (err instanceof ApiNotFoundError) {
+      return withCorsHeaders(c.json({ error: err.message }, 404));
+    }
+    throw err;
+  }
 
-  const authValue = c.req.header("x-api-key") ?? c.req.header("authorization");
-  if (!authValue) return c.json({ error: "Missing user API credential: send x-api-key (raw token) or Authorization (full value)" }, 401);
+  const auth = extractAuthCredential(c.req.raw);
+  const authIsOptional = loaded.meta.authOptional === true || loaded.meta.authHeaderName === "";
+  if (!auth && !authIsOptional) {
+    return withCorsHeaders(
+      c.json({ error: "Missing user API credential: send x-api-key (raw token) or Authorization (full value)" }, 401)
+    );
+  }
 
-  const server = createMcpServer(c.env, spec, rawSpecText, meta, authValue);
-  const transport = new WebStandardStreamableHTTPServerTransport({
-    sessionIdGenerator: undefined,
-    enableJsonResponse: true,
-    retryInterval: 1000
-  });
-  await server.connect(transport);
-  const response = await transport.handleRequest(c.req.raw);
-  c.executionCtx.waitUntil(transport.close());
-  return response;
+  const maxChars = Number(c.env.MAX_RESPONSE_CHARS ?? "40000");
+  const maxReq = Number(c.env.MAX_EXECUTE_REQUESTS ?? "20");
+
+  const handler = createMcpHandler(() =>
+    createMcpServer({
+      spec: loaded.spec,
+      meta: loaded.meta,
+      auth,
+      searchExecutor: createWorkerExecutor(c.env),
+      executeExecutor: createWorkerExecutor(c.env),
+      maxRequests: maxReq,
+      maxResponseChars: maxChars,
+    })
+  );
+
+  const response = await handler.fetch(c.req.raw);
+  return withCorsHeaders(response);
 });
 
 export default {
@@ -157,9 +291,9 @@ export default {
             if (updated.changed && updated.metadata && updated.processedText) {
               await Promise.all([
                 env.SPEC_BUCKET.put(updated.metadata.objectKey, updated.processedText, {
-                  httpMetadata: { contentType: "application/json" }
+                  httpMetadata: { contentType: "application/json" },
                 }),
-                env.SPEC_CACHE.put(`api:${meta.apiId}:meta`, JSON.stringify(updated.metadata))
+                env.SPEC_CACHE.put(`api:${meta.apiId}:meta`, JSON.stringify(updated.metadata)),
               ]);
             }
           } catch (err) {
@@ -168,5 +302,5 @@ export default {
         }
       })()
     );
-  }
+  },
 };

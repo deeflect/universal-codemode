@@ -5,7 +5,7 @@ export interface RateLimiter {
 export interface Env {
   SPEC_BUCKET: R2Bucket;
   SPEC_CACHE: KVNamespace;
-  ADMIN_TOKEN: string;
+  ADMIN_TOKEN?: string;
   LOADER?: WorkerLoader;
   MAX_EXECUTE_REQUESTS?: string;
   MAX_RESPONSE_CHARS?: string;
@@ -13,6 +13,11 @@ export interface Env {
 }
 
 export type HttpMethod = "get" | "post" | "put" | "patch" | "delete" | "options" | "head";
+
+export type AuthCredential =
+  | { kind: "api-key"; value: string }
+  | { kind: "authorization"; value: string }
+  | null;
 
 export interface NormalizedOperation {
   operationId: string;
@@ -49,6 +54,7 @@ export interface RegisterPayload {
   auth?: {
     headerName?: string;
     prefix?: string;
+    optional?: boolean;
   };
 }
 
@@ -60,20 +66,10 @@ export interface ApiMetadata {
   allowedHosts: string[];
   authHeaderName: string;
   authPrefix: string;
+  authOptional?: boolean;
   objectKey: string;
   sourceUrl?: string;
   specHash?: string;
   endpointCount?: number;
   warnings?: string[];
-}
-
-export interface CatalogEntry {
-  apiId: string;
-  sourceUrl: string;
-  baseUrl: string;
-  allowedHosts: string[];
-  auth?: {
-    headerName?: string;
-    prefix?: string;
-  };
 }

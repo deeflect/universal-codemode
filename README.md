@@ -1,5 +1,5 @@
 <p align="center">
-  <h1 align="center">codemode</h1>
+  <h1 align="center">codemode v2</h1>
 </p>
 
 <p align="center">
@@ -8,8 +8,9 @@
 
 <p align="center">
   <a href="https://cm.deeflect.com"><img src="https://img.shields.io/badge/Live-cm.deeflect.com-black?style=flat-square" alt="Live" /></a>
-  <img src="https://img.shields.io/badge/APIs-56-blue?style=flat-square" alt="56 APIs" />
-  <img src="https://img.shields.io/badge/protocol-MCP-purple?style=flat-square" alt="MCP" />
+  <img src="https://img.shields.io/badge/version-2.0.0-0066ff?style=flat-square" alt="Version 2.0.0" />
+  <img src="https://img.shields.io/badge/APIs-56+-blue?style=flat-square" alt="56+ APIs" />
+  <img src="https://img.shields.io/badge/MCP-2026--07--28-purple?style=flat-square" alt="MCP 2026-07-28" />
   <img src="https://img.shields.io/badge/language-TypeScript-blue?style=flat-square" alt="TypeScript" />
   <img src="https://img.shields.io/badge/license-MIT-green?style=flat-square" alt="MIT" />
 </p>
@@ -20,9 +21,20 @@
 
 ---
 
-Most MCP servers flood your context window with hundreds of tool definitions. codemode gives your AI two tools instead: `search` and `execute`, built on [Cloudflare's Code Mode pattern](https://blog.cloudflare.com/code-mode-mcp/). Your AI writes code to search API docs and make calls. That's it.
+Most MCP servers flood your context window with hundreds of tool definitions. **codemode v2** gives your AI two tools instead: `search` and `execute`, built on [Cloudflare's Code Mode SDK](https://github.com/cloudflare/agents/tree/main/packages/codemode) (`@cloudflare/codemode` 0.5) and the [MCP v2 TypeScript Server SDK](https://github.com/modelcontextprotocol/typescript-sdk) (`@modelcontextprotocol/server` 2.5). Your AI writes plain JavaScript to inspect API specs and make calls. That's it.
 
-56 APIs out of the box. GitHub, Stripe, OpenAI, Slack, Notion, Discord, and 50 more.
+56+ APIs out of the box. GitHub, Stripe, OpenAI, Anthropic, Slack, Notion, Discord, Cloudflare, and more.
+
+---
+
+## What's new in Code Mode v2
+
+- **MCP `2026-07-28` + `2025` dual-era stateless serving:** Migrated from `@modelcontextprotocol/sdk` v1 to `@modelcontextprotocol/server` v2 (`createMcpHandler` on Cloudflare Workers, `serveStdio` on local CLI) with CORS preflight, `cacheHints`, `tools: { listChanged: false }`, and MCP tool annotations (`readOnlyHint`, `destructiveHint`, `openWorldHint`).
+- **`@cloudflare/codemode` 0.5 core (zero AI SDK bloat):** Dropped `ai`, `vercel`, and legacy `wrangler` dependencies. Uses `DynamicWorkerExecutor` directly on Workers with `codemode.spec()` (plus `codemode.getSpec()` alias for v1 compatibility) and `codemode.request()`.
+- **Structural JSON truncation:** Large tool responses are shrunk in place (largest fields/items first, valid JSON preserved, surrogate-pair safe) with an optional per-call `truncate: false` override.
+- **Hardened egress & spec ingestion:** `redirect: "manual"` prevents 302 host-allowlist bypasses, timing-safe `ADMIN_TOKEN` validation, fixed `Authorization` passthrough (no double `Bearer `), RFC 6901 `$ref` pointer unescaping (`~1`/`~0`), `$ref` parameter merging, Swagger 2.0 support, in-isolate spec LRU caching, and Cloudflare Rate Limit binding.
+- **Terminable `worker_threads` local CLI:** Local `universal-codemode-mcp serve` shares the exact same MCP server and request proxy as the Worker, runs code in a fresh `worker_threads` Worker with `env: {}` (secrets never leak to sandbox code), kills infinite loops on timeout, and can load raw OpenAPI JSON/YAML files directly via `--spec path/to/openapi.yaml`.
+- **Modern Cloudflare toolchain:** `cf` CLI + `cloudflare.config.ts` + `@cloudflare/vite-plugin` (Vite 8) + `@cloudflare/vitest-plugin` (Vitest 5).
 
 ---
 
@@ -30,21 +42,18 @@ Most MCP servers flood your context window with hundreds of tool definitions. co
 
 ```
 Your AI agent → "find the endpoint to create a repo"
-  → search() → AI writes JS to query the API spec → returns matching endpoints
+  → search() → AI writes JS using codemode.spec() → returns matching endpoints
 
-Your AI agent → "create a repo called my-project"  
-  → execute() → AI writes JS to call the API → your server proxies the request → returns result
+Your AI agent → "create a repo called my-project"
+  → execute() → AI writes JS using codemode.request() → host proxy injects auth & enforces allowlist → returns result
 ```
 
-Traditional MCP servers expose hundreds of tools per API. A single large API can eat 500K+ tokens just for tool definitions, which is more than most context windows.
-
-codemode exposes **2 tools total**, regardless of API size. The AI figures out the rest by writing code against a searchable spec.
-
-| | Traditional MCP | codemode |
+| | Traditional MCP | codemode v2 |
 |---|---|---|
-| Tools per API | 100-500+ | **2** |
-| Tokens used | 100K-1M+ | **~1,000** |
-| Adding a new API | Build a new MCP server | **Point at an OpenAPI spec** |
+| Tools per API | 100–500+ | **2** (`search`, `execute`) |
+| Tokens used | 100K–1M+ | **~1,000** |
+| Protocol | Stateful / legacy SSE | **MCP 2026-07-28 + 2025 stateless** |
+| Adding a new API | Build a new MCP server | **Point at an OpenAPI / Swagger spec** |
 
 ---
 
@@ -66,19 +75,22 @@ Add to your MCP config:
 }
 ```
 
+You can send either `x-api-key: <raw_token>` (prefixed using the API's configured auth profile, e.g. `Bearer `) or `Authorization: <full_header_value>` (passed through as-is without double-prefixing).
+
 **Cursor** → Settings → MCP → Add server → paste the URL.
 
 **OpenClaw** → Add to your MCP config with the same URL + header.
 
-Your AI now has full GitHub API access. Ask it anything.
-
-### Self-hosted (run locally)
+### Self-hosted (run locally over stdio)
 
 ```bash
 npm install -g universal-codemode-mcp
 
-# Run with any supported API
+# Run with a local spec in .ucmcp/specs/<name>.json
 universal-codemode-mcp serve --spec github
+
+# Or point directly at any OpenAPI 3.x / Swagger 2.0 JSON or YAML file
+universal-codemode-mcp serve --spec ./openapi.yaml
 ```
 
 Add to Claude Code as a local server:
@@ -88,7 +100,10 @@ Add to Claude Code as a local server:
     "github": {
       "command": "universal-codemode-mcp",
       "args": ["serve", "--spec", "github"],
-      "env": { "UCMCP_AUTH_VALUE": "your_github_token" }
+      "env": {
+        "UCMCP_AUTH_VALUE": "your_github_token",
+        "UCMCP_AUTH_PREFIX": "Bearer "
+      }
     }
   }
 }
@@ -96,7 +111,7 @@ Add to Claude Code as a local server:
 
 ---
 
-## Supported APIs (56)
+## Supported APIs (56+)
 
 <details>
 <summary><strong>Tier 1 — Core</strong></summary>
@@ -185,27 +200,27 @@ Add to Claude Code as a local server:
 
 ## Deploy your own
 
-Deploy to Cloudflare Workers (free tier handles 100K requests/day):
+Deploy to Cloudflare Workers using the `cf` CLI and `cloudflare.config.ts`:
 
 ```bash
 # Clone
 git clone https://github.com/deeflect/universal-codemode.git
-cd codemode
+cd universal-codemode
 
-# Install
+# Install & verify
 npm install
+npm run check
 
-# Setup Cloudflare resources
-wrangler login
-wrangler kv namespace create SPEC_CACHE    # copy ID to wrangler.jsonc
-wrangler r2 bucket create codemode-specs
-wrangler secret put ADMIN_TOKEN            # set your admin password
+# Configure Cloudflare resources in cloudflare.config.ts (KV namespace, R2 bucket, route)
+# Set admin secret
+npx cf secret put ADMIN_TOKEN
 
-# Deploy
+# Preview build or deploy
+npm run deploy -- --dry-run
 npm run deploy
 
-# Seed all 56 APIs
-npm run seed-catalog
+# Seed the catalog
+ADMIN_TOKEN=your_admin_token UCMCP_BASE_URL=https://your-worker.workers.dev npm run seed-catalog
 ```
 
 Your server is live at `https://your-worker.workers.dev/mcp?api_id=<api>`.
@@ -214,11 +229,11 @@ Your server is live at `https://your-worker.workers.dev/mcp?api_id=<api>`.
 
 ## Register custom APIs
 
-Have an OpenAPI spec? Register it:
+Have an OpenAPI 3.x or Swagger 2.0 spec? Register it:
 
 ```bash
 curl -X POST https://your-server/register \
-  -H "Authorization: Bearer YOUR_ADMIN_TOKEN" \
+  -H "Authorization: Bearer <ADMIN_TOKEN>" \
   -H "Content-Type: application/json" \
   -d '{
     "apiId": "my-api",
@@ -229,45 +244,49 @@ curl -X POST https://your-server/register \
   }'
 ```
 
-Supports JSON and YAML specs. Auto-resolves `$ref`s. Specs refresh weekly via cron.
+Supports JSON and YAML specs, OpenAPI 3.x and Swagger 2.0, RFC 6901 `$ref` resolution, and weekly auto-refresh via cron.
 
 ---
 
 ## How auth works
 
-Run it locally and your keys never leave your machine. On the hosted endpoint, you pass credentials via the `x-api-key` header on each MCP request. The server holds them in memory only to make the API call you asked for, then drops them. They're never stored, and our code never logs them.
+Run it locally and your keys never leave your machine (sandbox worker threads run with `env: {}` and receive zero credentials). On the hosted endpoint, you pass credentials via `x-api-key` or `Authorization` on each MCP request. The host Worker holds them in memory only to execute the outbound request you asked for (never inside the sandbox isolate), then drops them.
 
 ```
-User → x-api-key: sk_live_xxx → codemode server → Authorization: Bearer sk_live_xxx → Stripe API
+User → x-api-key: sk_live_xxx → codemode Worker (host proxy) → Authorization: Bearer sk_live_xxx → Stripe API
 ```
 
 ---
 
 ## Architecture
 
+See [ARCHITECTURE.md](ARCHITECTURE.md) and [docs/security.md](docs/security.md) for module boundaries, trust invariants, and security controls.
+
 ```
-┌─────────────────────────────────────────────┐
-│  AI Agent (Claude, Cursor, Codex, OpenClaw) │
-│  Gets 2 tools: search() + execute()        │
-└──────────────┬──────────────────────────────┘
-               │ MCP (JSON-RPC)
-┌──────────────▼──────────────────────────────┐
-│  codemode server (Cloudflare Worker)        │
-│                                             │
-│  search(code)                               │
-│  → Sandbox (no network)                     │
-│  → Runs user code against preprocessed spec │
-│  → Returns matching endpoints/schemas       │
-│                                             │
-│  execute(code)                              │
-│  → Sandbox (restricted network)             │
-│  → Runs user code with api.request()        │
-│  → GlobalOutbound: host allowlist + auth    │
-│  → Returns API response                    │
-│                                             │
-│  Spec storage: R2 + KV                      │
-│  Weekly auto-refresh via cron               │
-└─────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────┐
+│  AI Agent (Claude, Cursor, Codex, OpenClaw)              │
+│  MCP 2026-07-28 + 2025 stateless · 2 tools:              │
+│  search(code, truncate?) + execute(code, truncate?)      │
+└───────────────────────────┬──────────────────────────────┘
+                            │ MCP (Streamable HTTP / stdio)
+┌───────────────────────────▼──────────────────────────────┐
+│  codemode v2 server (Cloudflare Worker / Node CLI)       │
+│                                                          │
+│  search(code)                                            │
+│  → DynamicWorkerExecutor (globalOutbound: null)          │
+│  → codemode.spec() / codemode.getSpec()                  │
+│  → Structural JSON truncation                            │
+│                                                          │
+│  execute(code)                                           │
+│  → DynamicWorkerExecutor (globalOutbound: null)          │
+│  → RPC → host request proxy                              │
+│  → allowedHosts + redirect: "manual" + auth injection    │
+│  → Structural JSON truncation                            │
+│                                                          │
+│  Spec storage: R2 + KV + in-isolate LRU cache            │
+│  Rate limit: Cloudflare Rate Limit binding               │
+│  Weekly auto-refresh via cron                            │
+└──────────────────────────────────────────────────────────┘
 ```
 
 ---
@@ -284,7 +303,7 @@ Full policy: [cm.deeflect.com/privacy.html](https://cm.deeflect.com/privacy.html
 
 ## Credits
 
-Powered by [`@cloudflare/codemode`](https://www.npmjs.com/package/@cloudflare/codemode) — the official Code Mode SDK. Built on [Cloudflare's Code Mode](https://blog.cloudflare.com/code-mode-mcp/) pattern and their [Agents SDK](https://github.com/cloudflare/agents) + [MCP server](https://github.com/cloudflare/mcp). The Cloudflare team did the hard work of figuring out this approach and open-sourcing it.
+Powered by [`@cloudflare/codemode`](https://www.npmjs.com/package/@cloudflare/codemode) and [`@modelcontextprotocol/server`](https://www.npmjs.com/package/@modelcontextprotocol/server). Built on [Cloudflare's Code Mode](https://blog.cloudflare.com/code-mode-mcp/) pattern and their [Agents SDK](https://github.com/cloudflare/agents) + [MCP server](https://github.com/cloudflare/mcp).
 
 ---
 
@@ -298,7 +317,7 @@ MIT. Do whatever you want with it.
 
 Made by [Dee](https://deeflect.com) — AI Engineer + Product Designer in LA. Built codemode after watching too many MCP servers nuke a context window for no reason.
 
-The Cloudflare team did the hard part. I just packaged the result with 56 APIs and a casual attitude. Star if it saved your context, open an issue if it didn't.
+The Cloudflare team did the hard part. I just packaged the result with 56+ APIs and a casual attitude. Star if it saved your context, open an issue if it didn't.
 
 Need MCP work or AI integrations shipped fast? [dee.agency](https://dee.agency?utm_source=codemode&utm_medium=readme).
 

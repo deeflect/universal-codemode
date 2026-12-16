@@ -2,27 +2,24 @@
 
 ## Core controls
 
-- **Search isolation:** `globalOutbound: null` so search code cannot access network.
-- **Execute host policy:** outbound calls are blocked unless hostname is in registered `allowedHosts`.
-- **Auth injection server-side:** user credentials are taken from MCP request headers and added at outbound layer.
-- **Timeouts:** both search and execute sandbox runs enforce a 10s timeout.
-- **Request budget:** execute helper enforces `MAX_EXECUTE_REQUESTS` per run.
-- **Response bounds:** results are truncated with explicit truncation marker.
-- **Rate limiting:** `/mcp` enforces 100 req/min/IP.
+- **Sandbox network isolation:** Both `search` and `execute` run inside Cloudflare `DynamicWorkerExecutor` with `globalOutbound: null` — sandbox code has no direct `fetch` access to the internet.
+- **Host-side egress allowlist & redirect lock:** `src/request.ts` enforces relative paths (blocking schemes, protocol-relative URLs, credentials, and `basePath` traversal), verifies `allowedHosts`, and uses `redirect: "manual"` so 3xx redirects never bypass the allowlist or leak credentials.
+- **Server-side auth injection:** Credentials (`x-api-key` or `Authorization`) are held on the host Worker and applied last on outbound headers; sandbox code cannot read or spoof them. On local CLI, worker threads start with `env: {}` so `process.env.UCMCP_AUTH_VALUE` is inaccessible to executed code.
+- **Timeouts & resource caps:** 10s sandbox execution timeout (terminable `worker_threads` on Node), 15s upstream fetch timeout, 2 MB upstream response read cap, per-run request budget (`MAX_EXECUTE_REQUESTS`), and structural JSON truncation (`MAX_RESPONSE_CHARS`).
+- **Rate limiting:** `/mcp` enforces Cloudflare's native `MCP_RATE_LIMIT` binding (100 req/60s per IP), with a zero-KV-write in-isolate fallback for local dev.
 
 ## Admin and secrets
 
-- `/register` is protected by `Authorization: Bearer <ADMIN_TOKEN>`.
-- `ADMIN_TOKEN` must be configured as a Wrangler secret (`wrangler secret put ADMIN_TOKEN`), not plaintext vars.
+- `/register` and `/register-processed` reject requests whenever `ADMIN_TOKEN` is unset or empty, and compare SHA-256 digests with `crypto.subtle.timingSafeEqual`.
+- `ADMIN_TOKEN` is declared as `bindings.secret()` in `cloudflare.config.ts` and must be provisioned via `cf secret put ADMIN_TOKEN`.
 
 ## Spec ingestion hardening
 
-- Validates OpenAPI shape (`openapi/swagger` + `paths`).
-- Supports JSON and YAML source documents.
-- Local `$ref` is resolved recursively.
-- External `$ref` is not yet dereferenced; warnings are recorded and surfaced to callers.
+- Validates `apiId` (`^[a-zA-Z0-9_-]{2,64}$`) on both `/register` and `/register-processed`.
+- Blocks private, loopback, and link-local `sourceUrl` hosts on fetch, enforces a 15s timeout and 25 MB size limit.
+- Resolves local RFC 6901 `$ref` pointers (`~1`/`~0`), detects cycles without false positives on sibling refs, and warns on external or unresolved `$ref`s.
 
 ## Known limitations
 
-- External `$ref` support is warning-only (future: json-schema-ref-parser full dereference).
-- Cloudflare `ctx.exports` pattern for dynamic outbound service is runtime-supported but lightly documented.
+- External `$ref` URLs are not dereferenced (warnings are surfaced to callers).
+- The local CLI `node:worker_threads` sandbox prevents accidental secret reads and hangs, but is not a multi-tenant OS/VM security boundary; use Cloudflare Dynamic Worker Isolates for untrusted code.

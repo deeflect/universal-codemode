@@ -3,7 +3,7 @@ import { bindings, defineConfig, triggers } from "cf/config";
 export default defineConfig({
 	worker: {
 		name: "universal-codemode-mcp",
-		compatibilityDate: "2026-01-12",
+		compatibilityDate: "2026-12-01",
 		compatibilityFlags: [
 			"nodejs_compat",
 		],
@@ -26,6 +26,7 @@ export default defineConfig({
 		env: {
 			MAX_EXECUTE_REQUESTS: bindings.text("20"),
 			MAX_RESPONSE_CHARS: bindings.text("40000"),
+			ADMIN_TOKEN: bindings.secret(),
 			SPEC_CACHE: bindings.kv({
 				id: "62762f4d902845adb323a2596c7397c3",
 			}),
@@ -33,6 +34,13 @@ export default defineConfig({
 				name: "codemode-specs",
 			}),
 			LOADER: bindings.workerLoader(),
+			MCP_RATE_LIMIT: bindings.rateLimit({
+				namespace: "1001",
+				simple: {
+					limit: 100,
+					period: 60,
+				},
+			}),
 		},
 	},
 });

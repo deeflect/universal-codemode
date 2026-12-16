@@ -1,31 +1,21 @@
 # Architecture
 
-## Hosted (Cloudflare)
+See root [ARCHITECTURE.md](../ARCHITECTURE.md) for the living module boundary and invariant map.
 
-1. `POST /register` ingests OpenAPI (JSON or YAML), validates, resolves local refs, normalizes operations, stores:
-   - R2: processed spec JSON text
-   - KV: API metadata + `apis:list`
-2. `POST /mcp?api_id=...` loads metadata + raw spec text from R2.
-3. Per request it creates MCP server with two tools:
-   - `search(code)` sandbox: no network (`globalOutbound: null`)
-   - `execute(code)` sandbox: `api.request()` over `GlobalOutbound`
-4. `GlobalOutbound` enforces host allowlist and injects user auth header.
+## Hosted (Cloudflare Workers)
 
-## Data model
+1. `POST /register` (or `POST /register-processed`) ingests OpenAPI 3.x / Swagger 2.0 (JSON or YAML), validates `apiId`, resolves local RFC 6901 `$ref`s, normalizes operations, and stores:
+   - R2 (`SPEC_BUCKET`): processed spec JSON at `apis/<apiId>/spec.json`
+   - KV (`SPEC_CACHE`): metadata at `api:<apiId>:meta`
+2. `ALL /mcp?api_id=...` checks `MCP_RATE_LIMIT`, loads metadata from KV and parsed spec from an in-isolate LRU cache (falling back to R2), and serves MCP `2026-07-28` + `2025` stateless requests via `@modelcontextprotocol/server`'s `createMcpHandler`.
+3. Each request instantiates a fresh `McpServer` exposing two annotated tools:
+   - `search(code, truncate?)`: `DynamicWorkerExecutor` (`globalOutbound: null`) exposing `codemode.spec()` / `codemode.getSpec()`
+   - `execute(code, truncate?)`: `DynamicWorkerExecutor` (`globalOutbound: null`) calling the host-side `request` proxy over Workers RPC
+4. The host-side request proxy (`src/request.ts`) validates relative paths, enforces `allowedHosts`, injects user auth headers, blocks auto-redirects (`redirect: "manual"`), enforces per-run request budgets, and caps response body reads.
 
-- `ProcessedSpec`: compact search/execute dataset
-- `operationMap`: operationId -> method/path map for execute helper
-- `ApiMetadata`: auth profile, source URL, hash, endpoint count, warning list
+## Local / Self-Hosted CLI
 
-## Catalog + refresh
-
-- `catalog/*.json`: prefilled providers (20+)
-- `npm run seed-catalog`: bulk register all entries
-- weekly cron (`wrangler triggers.crons`) re-fetches `sourceUrl`, recomputes hash, updates only changed specs.
-
-## Local/self-hosted option
-
-`npx universal-codemode-mcp serve` starts stdio MCP server in Node:
-- local spec store: `.ucmcp/specs/*.json`
-- sandbox: Node worker threads
-- same tools (`search`, `execute`) and request helper shape
+`universal-codemode-mcp serve [--spec <name-or-openapi-path>]` runs over stdio via `@modelcontextprotocol/server/stdio`'s `serveStdio`:
+- Reuses `src/mcp.ts` and `src/request.ts` compiled to `dist/`.
+- Executes code in a fresh `node:worker_threads` Worker with `env: {}` (secrets never enter the worker) and terminates on timeout.
+- Supports processed specs in `.ucmcp/specs/*.json` or raw OpenAPI JSON/YAML files directly.
