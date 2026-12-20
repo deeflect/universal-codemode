@@ -34,6 +34,7 @@
   },
   "dependencies": {
     "@cloudflare/codemode": "^0.5.9",
+    "acorn": "^8.17.0",
     "@modelcontextprotocol/server": "^2.5.0",
     "hono": "^4.13.27",
     "js-yaml": "^4.3.3",

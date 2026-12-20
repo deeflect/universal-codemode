@@ -1,12 +1,8 @@
-import { createRequire } from "node:module";
 import { Worker } from "node:worker_threads";
 import type { ExecuteResult, Executor, ResolvedProvider } from "@cloudflare/codemode";
+import * as acorn from "acorn";
 
 type Node = { type: string; start: number; end: number; expression?: Node; id?: { name: string } | null };
-// The Worker shapes scripts with the acorn copy inside @cloudflare/codemode; reuse it instead of adding a dependency.
-const acorn = createRequire(createRequire(import.meta.url).resolve("@cloudflare/codemode"))("acorn") as {
-  parse(source: string, options: Record<string, unknown>): { body: Node[] };
-};
 
 /**
  * Shape a script like the Worker's normalizeCode, but as a function body: the script is never pasted
@@ -17,7 +13,7 @@ function toFunctionBody(raw: string): string {
   let body: Node[];
   try {
     // Script goal with top-level return and await: the same grammar V8 uses for the async function body.
-    body = acorn.parse(source, { ecmaVersion: "latest", allowReturnOutsideFunction: true, allowAwaitOutsideFunction: true }).body;
+    body = acorn.parse(source, { ecmaVersion: "latest", allowReturnOutsideFunction: true, allowAwaitOutsideFunction: true }).body as unknown as Node[];
   } catch {
     return source; // V8 reports the syntax error when it compiles the body
   }
