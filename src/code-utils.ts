@@ -13,23 +13,6 @@ function sliceSafe(text: string, end: number): string {
   return text.slice(0, end);
 }
 
-/**
- * Normalize an LLM-supplied JS snippet into an executable async function expression.
- * Arrow/function expressions are bound and called inside a wrapper, so a trailing `;` or
- * comment after them needs no stripping; bare statement blocks are wrapped in `async () => { ... }`.
- */
-export function normalizeJsCode(raw: string): string {
-  const trimmed = raw.trim();
-  if (!trimmed) return "async () => {}";
-
-  // No comment stripping: a regex cannot tell `//` in a string, template or regex literal from a comment.
-  if (/^(?:async\s+)?(?:\([^)]*\)|[a-zA-Z_$][\w$]*)\s*=>/.test(trimmed) || /^(?:async\s+)?function\b/.test(trimmed)) {
-    // An IIFE matches the arrow test but is already a call; await its value instead of calling it.
-    return `async () => {\nconst __codemodeFn = ${trimmed}\n;return typeof __codemodeFn === "function" ? await __codemodeFn() : await __codemodeFn;\n}`;
-  }
-  return `async () => {\n${trimmed}\n}`;
-}
-
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 
 function toJsonSafe(value: unknown, seen = new WeakSet<object>()): Json {

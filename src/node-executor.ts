@@ -1,6 +1,33 @@
+import { createRequire } from "node:module";
 import { Worker } from "node:worker_threads";
 import type { ExecuteResult, Executor, ResolvedProvider } from "@cloudflare/codemode";
-import { normalizeJsCode } from "./code-utils.js";
+
+type Node = { type: string; start: number; end: number; expression?: Node; id?: { name: string } | null };
+// The Worker shapes scripts with the acorn copy inside @cloudflare/codemode; reuse it instead of adding a dependency.
+const acorn = createRequire(createRequire(import.meta.url).resolve("@cloudflare/codemode"))("acorn") as {
+  parse(source: string, options: Record<string, unknown>): { body: Node[] };
+};
+
+/**
+ * Shape a script like the Worker's normalizeCode, but as a function body: the script is never pasted
+ * inside a wrapper it could close early, and `return (` ... `)` only goes around a whole parsed expression.
+ */
+function toFunctionBody(raw: string): string {
+  const source = raw.trim();
+  let body: Node[];
+  try {
+    // Script goal with top-level return and await: the same grammar V8 uses for the async function body.
+    body = acorn.parse(source, { ecmaVersion: "latest", allowReturnOutsideFunction: true, allowAwaitOutsideFunction: true }).body;
+  } catch {
+    return source; // V8 reports the syntax error when it compiles the body
+  }
+  const last = body.at(-1);
+  const slice = (node: Node) => source.slice(node.start, node.end);
+  if (body.length === 1 && last?.expression?.type === "ArrowFunctionExpression") return `return (${slice(last.expression)})()`;
+  if (body.length === 1 && last?.type === "FunctionDeclaration" && last.id) return `${source}\nreturn ${last.id.name}()`;
+  if (last?.type === "ExpressionStatement" && last.expression) return `${source.slice(0, last.start)}return (${slice(last.expression)})`;
+  return source;
+}
 
 // Binary and Date values cross the realm boundary as tagged JSON. The same source is evaluated in the
 // worker and inside the sandbox context, so each side builds its own realm's objects from plain strings.
@@ -297,7 +324,7 @@ const SANDBOX_HARNESS = `"use strict";
   const run = async (code) => {
     try {
       const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-      const fn = new AsyncFunction("console", ...providerNames, "return await (" + code + ")();");
+      const fn = new AsyncFunction("console", ...providerNames, code);
       const result = await fn(scopedConsole, ...providerNames.map(makeNamespace));
       send(stringify({ type: "done", result, logs }, replacer));
     } catch (err) {
@@ -380,12 +407,7 @@ export class NodeWorkerExecutor implements Executor {
     code: string,
     providersOrFns: ResolvedProvider[] | Record<string, (...args: unknown[]) => Promise<unknown>>
   ): Promise<ExecuteResult> {
-    let normalized: string;
-    try {
-      normalized = normalizeJsCode(code);
-    } catch (err) {
-      return { result: undefined, error: err instanceof Error ? err.message : String(err), logs: [] };
-    }
+    const normalized = toFunctionBody(code);
 
     const providers = toProviderMap(providersOrFns);
     const providerNames = Object.keys(providers);

@@ -214,6 +214,36 @@ const COMMENT_CASES: [string, string, unknown][] = [
   ["IIFE with trailing semicolon", "(async () => { return 'iife' })();", "iife"],
 ];
 
+// The three shapes from tests/mcp.test.ts that the Worker runs.
+const DECLARATION_CASES: [string, string, unknown][] = [
+  ["function declaration then return", "function helper(x) { return x * 2 }\nreturn helper(21)", 42],
+  ["async function declaration then return await", "async function main() { return 'm' }\nreturn await main();", "m"],
+  ["async function declaration then call", "async function main() { return 'm' }\nmain()", "m"],
+  ["a lone function declaration is called", "async function main() { return 'lone' }", "lone"],
+];
+
+describe("NodeWorkerExecutor function declarations", () => {
+  it.each(DECLARATION_CASES)("%s", async (_name, code, expected) => {
+    const out = await new NodeWorkerExecutor(5_000).execute(code, []);
+    expect(out.error).toBeUndefined();
+    expect(out.result).toEqual(expected);
+  });
+});
+
+describe("NodeWorkerExecutor wrapper", () => {
+  it.each([
+    "}); globalThis.x = 1; (() => {",
+    "}); codemode.hit(); (() => {",
+    "})(); codemode.hit(); (async () => {",
+    "async () => 1\n}); codemode.hit(); (() => {",
+  ])("a script that closes the wrapper early fails to compile as a whole: %s", async (code) => {
+    let hits = 0;
+    const out = await new NodeWorkerExecutor(5_000).execute(code, { hit: async () => ++hits });
+    expect(out.error).toMatch(/Single function literal|Unexpected/); // V8 parses the body on its own
+    expect(hits).toBe(0);
+  });
+});
+
 describe("NodeWorkerExecutor one-line scripts with //", () => {
   it.each(COMMENT_CASES)("%s", async (_name, code, expected) => {
     const out = await new NodeWorkerExecutor(5_000).execute(code, []);
