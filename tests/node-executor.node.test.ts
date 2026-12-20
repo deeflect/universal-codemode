@@ -283,6 +283,7 @@ describe("NodeWorkerExecutor script shapes the Worker also accepts or refuses cl
   it.each([
     ["nameless async function", "async function () { return 'anon' }", "anon"],
     ["nameless function", "function () { return 1 + 1 }", 2],
+    ["nameless function with a trailing line comment", "function () { return 4 } // done", 4],
     ["nameless function with a trailing semicolon", "async function () { return await codemode.ping() };", "pong"],
     ["fenced script with a language", "```js\nreturn 1 + 1\n```", 2],
     ["bare fence around an arrow", "```\nasync () => 5\n```", 5],

@@ -8,7 +8,7 @@ type Node = { type: string; start: number; end: number; expression?: Node; id?: 
 function nameless(source: string): string | null {
   const expr = source.replace(/[;\s]+$/, "");
   try {
-    const body = acorn.parse(`(${expr})`, { ecmaVersion: "latest" }).body as unknown as Node[];
+    const body = acorn.parse(`(${expr}\n)`, { ecmaVersion: "latest" }).body as unknown as Node[];
     return body.length === 1 && body[0].expression?.type === "FunctionExpression" ? expr : null;
   } catch {
     return null;
@@ -32,7 +32,7 @@ function toFunctionBody(raw: string): string {
     if (err instanceof RangeError || /stack space|call stack/i.test(String((err as Error)?.message))) throw new Error("Script is too deeply nested or too long to analyze. Split it into smaller steps.");
     // A nameless `function () {}` is not a statement, but it is a whole-script function expression.
     const expr = nameless(source);
-    if (expr) return `return (${expr})()`;
+    if (expr) return `return (${expr}\n)()`; // the newline ends a trailing // comment
     return source; // V8 reports the syntax error when it compiles the body
   }
   const last = body.at(-1);
