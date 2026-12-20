@@ -127,6 +127,21 @@ describe("Code Mode v2 MCP server", () => {
     expect(rErr.json.result.content[0].text).toContain("boom");
   });
 
+  it.each([
+    ["URL in a string", 'async () => "https://example.com"', "https://example.com"],
+    ["URL in a template literal", "async () => `https://${'example.com'}//x`", "https://example.com//x"],
+    ["regex with \\/\\/", 'async () => String(/https:\\/\\//.test("https://a"))', "true"],
+    ["statement with a URL", 'return "https://example.com"', "https://example.com"],
+    ["real trailing comment", "async () => 'one' // done", "one"],
+    ["trailing semicolon then comment", "async () => { return 'two'; }; // done", "two"],
+    ["only a comment", "// nothing to do", "undefined"],
+  ])("runs one-line scripts with // in the Worker: %s", async (_name, code, expected) => {
+    const handler = await setupServer();
+    const res = await rpc(handler, { method: "tools/call", params: { name: "search", arguments: { code } } }, false);
+    expect(res.json.result.isError, res.json.result.content[0].text).toBeFalsy();
+    expect(res.json.result.content[0].text).toBe(expected);
+  });
+
   it("executes requests and truncates large JSON structurally while honoring truncate: false", async () => {
     const largeList = Array.from({ length: 120 }, (_, i) => ({ id: i, label: `widget-${i}-${"a".repeat(30)}` }));
     const mockFetch: typeof fetch = async () =>

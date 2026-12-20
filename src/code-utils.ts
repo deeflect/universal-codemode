@@ -15,26 +15,16 @@ function sliceSafe(text: string, end: number): string {
 
 /**
  * Normalize an LLM-supplied JS snippet into an executable async function expression.
- * Strips trailing whitespace, comments, and semicolons from arrow/function expressions,
- * and wraps bare statement blocks in `async () => { ... }`.
+ * Arrow/function expressions are bound and called inside a wrapper, so a trailing `;` or
+ * comment after them needs no stripping; bare statement blocks are wrapped in `async () => { ... }`.
  */
 export function normalizeJsCode(raw: string): string {
-  let trimmed = raw.trim();
+  const trimmed = raw.trim();
   if (!trimmed) return "async () => {}";
 
-  // Strip trailing comments and semicolons so `async () => { ... };` wraps cleanly as `(...)()`.
-  let prev: string;
-  do {
-    prev = trimmed;
-    trimmed = trimmed
-      .replace(/\/\*[\s\S]*?\*\/\s*$/g, "")
-      .replace(/\/\/[^\n]*$/g, "")
-      .replace(/;\s*$/g, "")
-      .trim();
-  } while (trimmed !== prev);
-
+  // No comment stripping: a regex cannot tell `//` in a string, template or regex literal from a comment.
   if (/^(?:async\s+)?(?:\([^)]*\)|[a-zA-Z_$][\w$]*)\s*=>/.test(trimmed) || /^(?:async\s+)?function\b/.test(trimmed)) {
-    return trimmed;
+    return `async () => {\nconst __codemodeFn = ${trimmed}\n;return await __codemodeFn();\n}`;
   }
   return `async () => {\n${trimmed}\n}`;
 }

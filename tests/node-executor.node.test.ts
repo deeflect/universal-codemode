@@ -198,3 +198,43 @@ describe("NodeWorkerExecutor standard globals (parity with the Worker runtime)",
     expect(r.hostileLeaks).toBe(0);
   });
 });
+
+// `//` inside literals must survive; a real trailing comment must not break the wrapper.
+const COMMENT_CASES: [string, string, unknown][] = [
+  ["URL in a string", 'async () => "https://example.com"', "https://example.com"],
+  ["URL in a template literal", "async () => `https://${'example.com'}//x`", "https://example.com//x"],
+  ["regex with \\/\\/", 'async () => /https:\\/\\//.test("https://a")', true],
+  ["split URL string", 'async () => "https:" + "//api.example.com"', "https://api.example.com"],
+  ["statement with a URL", 'return "https://example.com"', "https://example.com"],
+  ["real trailing comment", "async () => 1 // done", 1],
+  ["trailing semicolon then comment", "async () => { return 2; }; // done", 2],
+  ["statement with a trailing comment", "return 3 // done", 3],
+  ["only a comment", "// nothing to do", undefined],
+];
+
+describe("NodeWorkerExecutor one-line scripts with //", () => {
+  it.each(COMMENT_CASES)("%s", async (_name, code, expected) => {
+    const out = await new NodeWorkerExecutor(5_000).execute(code, []);
+    expect(out.error).toBeUndefined();
+    expect(out.result).toEqual(expected);
+  });
+});
+
+describe("NodeWorkerExecutor async timer callbacks", () => {
+  it("logs a rejected async callback like a sync throw and keeps the run and its logs", async () => {
+    const out = await new NodeWorkerExecutor(5_000).execute(
+      `async () => {
+        console.log("before");
+        setTimeout(async () => { throw new Error("late"); }, 1);
+        setTimeout(() => { throw new Error("sync"); }, 10);
+        await new Promise((r) => setTimeout(r, 30));
+        console.log("after");
+        return "main ok";
+      }`,
+      []
+    );
+    expect(out.error).toBeUndefined();
+    expect(out.result).toBe("main ok");
+    expect(out.logs).toEqual(["before", "Uncaught Error: late", "Uncaught Error: sync", "after"]);
+  });
+});

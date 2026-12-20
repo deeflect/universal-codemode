@@ -93,7 +93,9 @@ const SANDBOX_HARNESS = `"use strict";
     const t = timers.get(id);
     if (!t) return;
     if (t.repeat) arm(id, t.ms); else timers.delete(id);
-    try { t.fn(...t.args); } catch (err) { capture("Uncaught", String(err)); }
+    const uncaught = (err) => capture("Uncaught", String(err));
+    // An async callback's rejection is logged like a sync throw instead of killing the worker and its logs.
+    try { Promise.resolve(t.fn(...t.args)).catch(uncaught); } catch (err) { uncaught(err); }
   };
 
   class URLSearchParams {
