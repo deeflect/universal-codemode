@@ -13,6 +13,8 @@ describe("Worker HTTP routes", () => {
     const preflight = await SELF.fetch("https://cm.dee.ad/mcp", { method: "OPTIONS" });
     expect(preflight.status).toBe(204);
     expect(preflight.headers.get("access-control-allow-origin")).toBe("*");
+    // MCP 2026-07-28 clients send these on every POST.
+    expect(preflight.headers.get("access-control-allow-headers")).toMatch(/\bmcp-method\b.*\bmcp-name\b/);
   });
 
   it("blocks /register when ADMIN_TOKEN is wrong or unset", async () => {

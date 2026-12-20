@@ -120,7 +120,7 @@ function withCorsHeaders(response: Response): Response {
   headers.set("access-control-allow-methods", "GET, POST, DELETE, OPTIONS");
   headers.set(
     "access-control-allow-headers",
-    "content-type, accept, authorization, x-api-key, x-api-id, mcp-protocol-version, mcp-session-id, last-event-id"
+    "content-type, accept, authorization, x-api-key, x-api-id, mcp-protocol-version, mcp-method, mcp-name, mcp-session-id, last-event-id"
   );
   headers.set("access-control-expose-headers", "mcp-session-id, mcp-protocol-version");
   return new Response(response.body, {
