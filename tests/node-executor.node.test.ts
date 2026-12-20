@@ -39,4 +39,36 @@ describe("NodeWorkerExecutor (worker_threads sandbox)", () => {
     expect(a.logs).toEqual(["alpha"]);
     expect(b.logs).toEqual(["beta"]);
   });
+  it("gives sandbox code no Node host access (fs, network, process)", async () => {
+    const executor = new NodeWorkerExecutor(5_000);
+    const out = await executor.execute(
+      `async () => {
+        const viaCtor = (f) => { try { return f.constructor.constructor("return typeof process")(); } catch { return "blocked"; } };
+        let rpcErr;
+        try { await codemode.boom(); } catch (e) { rpcErr = viaCtor(e); }
+        Error.prepareStackTrace = (_e, sites) => sites.map((s) => { const f = s.getFunction(); return f ? viaCtor(f) : null; });
+        const stack = new Error().stack;
+        return {
+          process: typeof process,
+          require: typeof require,
+          fetch: typeof fetch,
+          globalThis: viaCtor(globalThis),
+          ns: viaCtor(codemode.ping),
+          rpcErr,
+          stack: stack.filter((x) => x === "object"),
+        };
+      };`,
+      [{ name: "codemode", fns: { ping: async () => 1, boom: async () => { throw new Error("x"); } } }]
+    );
+    expect(out.error).toBeUndefined();
+    expect(out.result).toEqual({
+      process: "undefined",
+      require: "undefined",
+      fetch: "undefined",
+      globalThis: "undefined",
+      ns: "undefined",
+      rpcErr: "undefined",
+      stack: [],
+    });
+  });
 });

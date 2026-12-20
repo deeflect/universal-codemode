@@ -22,4 +22,4 @@
 ## Known limitations
 
 - External `$ref` URLs are not dereferenced (warnings are surfaced to callers).
-- The local CLI `node:worker_threads` sandbox prevents accidental secret reads and hangs, but is not a multi-tenant OS/VM security boundary; use Cloudflare Dynamic Worker Isolates for untrusted code.
+- The local CLI runs code in an empty `node:vm` context inside a `worker_threads` Worker: no `process`, `require`, `fetch` or other Node APIs, and only JSON strings cross the boundary. Node does not treat `vm` as a hardened security boundary; use Cloudflare Dynamic Worker Isolates for hostile multi-tenant code.
