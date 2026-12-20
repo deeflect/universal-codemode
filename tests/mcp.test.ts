@@ -170,4 +170,31 @@ describe("Code Mode v2 MCP server", () => {
     const parsedFull = JSON.parse(full.json.result.content[0].text) as { items: unknown[] };
     expect(parsedFull.items).toHaveLength(120);
   });
+
+  it("gives each execute() run its own request budget on a long-lived server", async () => {
+    const { processed, metadata } = await ingestSpec({
+      apiId: "budget",
+      spec: { openapi: "3.0.0", info: { title: "B", version: "1" }, servers: [{ url: "https://api.b.test" }], paths: { "/w": { get: { operationId: "w" } } } },
+    });
+    const mockFetch: typeof fetch = async () => Response.json({ ok: true });
+    // One server for the whole session, like the stdio CLI.
+    const server = createMcpServer({
+      spec: processed,
+      meta: metadata,
+      auth: { kind: "api-key", value: "k" },
+      searchExecutor: createWorkerExecutor(env as unknown as Env, 5_000),
+      executeExecutor: createWorkerExecutor(env as unknown as Env, 5_000),
+      maxRequests: 1,
+      requestLimits: { fetchImpl: mockFetch },
+    });
+    const handler = createMcpHandler(() => server);
+    for (let run = 0; run < 2; run++) {
+      const res = await rpc(
+        handler,
+        { method: "tools/call", params: { name: "execute", arguments: { code: "async () => (await codemode.request({ operationId: 'w' })).status" } } },
+        false
+      );
+      expect(res.json.result.isError, `run ${run}: ${res.json.result.content[0].text}`).toBeFalsy();
+    }
+  });
 });

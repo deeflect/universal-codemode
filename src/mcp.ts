@@ -123,8 +123,6 @@ export function createMcpServer(options: CreateMcpServerOptions): McpServer {
     schemas: spec.schemas,
   });
 
-  const requestFn = makeApiRequestFunction(spec, meta, auth, maxRequests, requestLimits);
-
   server.registerTool(
     "search",
     {
@@ -205,7 +203,8 @@ export function createMcpServer(options: CreateMcpServerOptions): McpServer {
           {
             name: "codemode",
             fns: {
-              request: requestFn,
+              // Fresh closure per run: the request budget is per execute(), not per server.
+              request: makeApiRequestFunction(spec, meta, auth, maxRequests, requestLimits),
               spec: getSpecPayload,
               getSpec: getSpecPayload,
             },
