@@ -220,7 +220,10 @@ function normalizeSpec(raw: JsonRecord, payload: RegisterPayload): ProcessedSpec
   };
 }
 
-// shortcut: checks the literal host only; a public DNS name that resolves to a private IP still passes (Workers has no DNS API).
+// Checks the literal host. A public name that resolves to a private IP is refused at connect time by the
+// deployed Worker's edge on every fetch, so every manual redirect hop too (530, error 1016; see
+// developers.cloudflare.com/workers/runtime-apis/fetch/#outbound-fetch-ip-protections).
+// shortcut: local `cf dev` workerd does not enforce that; never register untrusted sourceUrls against a dev server.
 function isPrivateHost(host: string): boolean {
   if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".internal")) return true;
   if (host.startsWith("[")) {
