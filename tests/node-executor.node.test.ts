@@ -214,12 +214,20 @@ const COMMENT_CASES: [string, string, unknown][] = [
   ["IIFE with trailing semicolon", "(async () => { return 'iife' })();", "iife"],
 ];
 
-// The three shapes from tests/mcp.test.ts that the Worker runs.
+// The shapes from tests/mcp.test.ts that the Worker runs.
 const DECLARATION_CASES: [string, string, unknown][] = [
   ["function declaration then return", "function helper(x) { return x * 2 }\nreturn helper(21)", 42],
   ["async function declaration then return await", "async function main() { return 'm' }\nreturn await main();", "m"],
   ["async function declaration then call", "async function main() { return 'm' }\nmain()", "m"],
   ["a lone function declaration is called", "async function main() { return 'lone' }", "lone"],
+    // A declaration named like a global runs the script's own function, as on the Worker.
+    ["function named atob", "function atob(s) { return 'mine' }\nreturn atob('aGk=')", "mine"],
+    ["function named String", "function String(x) { return 'mine' }\nreturn String(1)", "mine"],
+    ["async function named fetch", "async function fetch() { return 'mine' }\nreturn await fetch('https://example.com')", "mine"],
+    ["function named console", "function console() { return 'mine' }\nreturn console()", "mine"],
+    ["function named globalThis", "function globalThis() { return 'mine' }\nreturn globalThis()", "mine"],
+    ["async function named setTimeout", "async function setTimeout() { return 'mine' }\nreturn await setTimeout()", "mine"],
+    ["ordinary helper next to a global of the same family", "function toBase64(s) { return btoa(s) }\nreturn toBase64('hi')", "aGk="],
 ];
 
 describe("NodeWorkerExecutor function declarations", () => {
