@@ -24,7 +24,8 @@ export function normalizeJsCode(raw: string): string {
 
   // No comment stripping: a regex cannot tell `//` in a string, template or regex literal from a comment.
   if (/^(?:async\s+)?(?:\([^)]*\)|[a-zA-Z_$][\w$]*)\s*=>/.test(trimmed) || /^(?:async\s+)?function\b/.test(trimmed)) {
-    return `async () => {\nconst __codemodeFn = ${trimmed}\n;return await __codemodeFn();\n}`;
+    // An IIFE matches the arrow test but is already a call; await its value instead of calling it.
+    return `async () => {\nconst __codemodeFn = ${trimmed}\n;return typeof __codemodeFn === "function" ? await __codemodeFn() : await __codemodeFn;\n}`;
   }
   return `async () => {\n${trimmed}\n}`;
 }

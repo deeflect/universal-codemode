@@ -135,7 +135,12 @@ describe("Code Mode v2 MCP server", () => {
     ["real trailing comment", "async () => 'one' // done", "one"],
     ["trailing semicolon then comment", "async () => { return 'two'; }; // done", "two"],
     ["only a comment", "// nothing to do", "undefined"],
-  ])("runs one-line scripts with // in the Worker: %s", async (_name, code, expected) => {
+    ["IIFE", "(async () => { return 'iife' })()", "iife"],
+    ["IIFE with trailing semicolon", "(async () => { return 'iife' })();", "iife"],
+    ["function declaration then return", "function helper(x) { return x * 2 }\nreturn helper(21)", "42"],
+    ["async function declaration then return await", "async function main() { return 'm' }\nreturn await main();", "m"],
+    ["async function declaration then call", "async function main() { return 'm' }\nmain()", "m"],
+  ])("runs ordinary script shapes in the Worker: %s", async (_name, code, expected) => {
     const handler = await setupServer();
     const res = await rpc(handler, { method: "tools/call", params: { name: "search", arguments: { code } } }, false);
     expect(res.json.result.isError, res.json.result.content[0].text).toBeFalsy();

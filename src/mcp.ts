@@ -1,7 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/server";
 import type { Executor } from "@cloudflare/codemode";
 import { z } from "zod";
-import { formatCodeResult, normalizeJsCode } from "./code-utils.js";
+import { formatCodeResult } from "./code-utils.js";
 import { makeApiRequestFunction, type ApiRequestLimits } from "./request.js";
 import type { ApiMetadata, AuthCredential, ProcessedSpec } from "./types.js";
 
@@ -147,8 +147,8 @@ export function createMcpServer(options: CreateMcpServerOptions): McpServer {
     },
     async ({ code, truncate }) => {
       try {
-        const normalized = normalizeJsCode(code);
-        const out = await searchExecutor.execute(normalized, [
+        // Each executor normalizes itself; the Worker's acorn parser handles IIFEs and declarations.
+        const out = await searchExecutor.execute(code, [
           {
             name: "codemode",
             fns: {
@@ -198,8 +198,7 @@ export function createMcpServer(options: CreateMcpServerOptions): McpServer {
     },
     async ({ code, truncate }) => {
       try {
-        const normalized = normalizeJsCode(code);
-        const out = await executeExecutor.execute(normalized, [
+        const out = await executeExecutor.execute(code, [
           {
             name: "codemode",
             fns: {

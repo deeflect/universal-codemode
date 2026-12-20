@@ -210,6 +210,8 @@ const COMMENT_CASES: [string, string, unknown][] = [
   ["trailing semicolon then comment", "async () => { return 2; }; // done", 2],
   ["statement with a trailing comment", "return 3 // done", 3],
   ["only a comment", "// nothing to do", undefined],
+  ["IIFE", "(async () => { return 'iife' })()", "iife"],
+  ["IIFE with trailing semicolon", "(async () => { return 'iife' })();", "iife"],
 ];
 
 describe("NodeWorkerExecutor one-line scripts with //", () => {
