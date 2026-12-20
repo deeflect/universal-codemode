@@ -72,3 +72,129 @@ describe("NodeWorkerExecutor (worker_threads sandbox)", () => {
     });
   });
 });
+
+describe("NodeWorkerExecutor standard globals (parity with the Worker runtime)", () => {
+  const run = (code: string, fns: Record<string, (input: unknown) => Promise<unknown>> = {}) =>
+    new NodeWorkerExecutor(5_000).execute(code, [{ name: "codemode", fns }]);
+
+  it("has timers, URL, encoding, base64, structuredClone, AbortController and crypto", async () => {
+    const out = await run(`async () => {
+      const order = [];
+      await new Promise((r) => setTimeout(() => { order.push("timeout"); r(); }, 5));
+      queueMicrotask(() => order.push("micro"));
+      let ticks = 0;
+      await new Promise((r) => { const id = setInterval(() => { if (++ticks === 3) { clearInterval(id); r(); } }, 1); });
+      const cleared = await new Promise((r) => { const id = setTimeout(() => r("fired"), 1); clearTimeout(id); setTimeout(() => r("cleared"), 5); });
+      const url = new URL("a b?x=1#h", "https://example.com:8443/base/");
+      url.searchParams.append("y", "2 3");
+      const params = new URLSearchParams({ a: "1", b: "x&y" });
+      params.append("a", "2");
+      const bytes = new TextEncoder().encode("héllo ✓");
+      const ctrl = new AbortController();
+      let heard = null;
+      ctrl.signal.addEventListener("abort", () => { heard = ctrl.signal.reason; });
+      ctrl.abort("stop");
+      const original = { d: new Date(0), m: new Map([["k", new Uint8Array([1, 2])]]), s: new Set([1]) };
+      const copy = structuredClone(original);
+      const random = crypto.getRandomValues(new Uint8Array(8));
+      return {
+        order, ticks, cleared,
+        href: url.href, host: url.host, path: url.pathname, search: url.search, hash: url.hash, origin: url.origin,
+        params: params.toString(), getAll: params.getAll("a"), parsed: new URLSearchParams("?q=a%20b&q=c").getAll("q"),
+        canParse: [URL.canParse("https://x.y"), URL.canParse("nope")],
+        bytes: Array.from(bytes), text: new TextDecoder().decode(bytes),
+        b64: btoa("hi!"), unb64: atob("aGkh"),
+        aborted: ctrl.signal.aborted, heard,
+        clone: [copy !== original, copy.d.getTime(), copy.m.get("k") instanceof Uint8Array, copy.m.get("k") !== original.m.get("k"), copy.s.has(1)],
+        random: random instanceof Uint8Array && random.length === 8,
+        uuid: /^[0-9a-f-]{36}$/.test(crypto.randomUUID()),
+      };
+    };`);
+    expect(out.error).toBeUndefined();
+    expect(out.result).toEqual({
+      order: ["timeout", "micro"], ticks: 3, cleared: "cleared",
+      href: "https://example.com:8443/base/a%20b?x=1&y=2+3#h", host: "example.com:8443", path: "/base/a%20b",
+      search: "?x=1&y=2+3", hash: "#h", origin: "https://example.com:8443",
+      params: "a=1&b=x%26y&a=2", getAll: ["1", "2"], parsed: ["a b", "c"],
+      canParse: [true, false],
+      bytes: [104, 195, 169, 108, 108, 111, 32, 226, 156, 147], text: "héllo ✓",
+      b64: "aGkh", unb64: "hi!",
+      aborted: true, heard: "stop",
+      clone: [true, 0, true, true, true],
+      random: true, uuid: true,
+    });
+  });
+
+  it("round-trips binary and dates between providers and sandbox code", async () => {
+    let received: unknown;
+    const out = await run(
+      `async () => {
+        const got = await codemode.read();
+        await codemode.write({ bytes: new Uint8Array([9, 8, 7]), buf: new Uint16Array([513]).buffer });
+        return { isU8: got.bytes instanceof Uint8Array, bytes: Array.from(got.bytes), isBuf: got.buf instanceof ArrayBuffer,
+          bufLen: got.buf.byteLength, f32: got.f32 instanceof Float32Array && got.f32[0] === 1.5, isDate: got.when instanceof Date,
+          out: new Uint8Array([1, 2, 255]), when: new Date(5) };
+      };`,
+      {
+        read: async () => ({ bytes: new Uint8Array([1, 2, 3]), buf: new ArrayBuffer(4), f32: new Float32Array([1.5]), when: new Date(0) }),
+        write: async (input) => { received = input; return null; },
+      }
+    );
+    expect(out.error).toBeUndefined();
+    const result = out.result as Record<string, unknown>;
+    expect(result).toMatchObject({ isU8: true, bytes: [1, 2, 3], isBuf: true, bufLen: 4, f32: true, isDate: true });
+    expect(result.out).toBeInstanceOf(Uint8Array);
+    expect(Array.from(result.out as Uint8Array)).toEqual([1, 2, 255]);
+    expect(result.when).toEqual(new Date(5));
+    const sent = received as { bytes: Uint8Array; buf: ArrayBuffer };
+    expect(sent.bytes).toBeInstanceOf(Uint8Array);
+    expect(Array.from(sent.bytes)).toEqual([9, 8, 7]);
+    expect(sent.buf).toBeInstanceOf(ArrayBuffer);
+    expect(Array.from(new Uint16Array(sent.buf))).toEqual([513]);
+  });
+
+  it("still blocks the classic escapes through every new global", async () => {
+    const out = await run(
+      `async () => {
+        const viaCtor = (f) => { try { return f.constructor.constructor("return typeof process")(); } catch { return "blocked"; } };
+        const viaProto = (e) => { try { return Object.getPrototypeOf(e).constructor.constructor("return typeof process")(); } catch { return "blocked"; } };
+        const caught = (fn) => { try { fn(); return "no error"; } catch (e) { return [viaCtor(e), viaProto(e)]; } };
+        const self = (() => { try { return this.constructor.constructor("return typeof process")(); } catch { return "blocked"; } })();
+        const fromTimer = await new Promise((r) => setTimeout(function () {
+          Error.prepareStackTrace = (_e, sites) => sites.map((s) => { const f = s.getFunction(); return f ? viaCtor(f) : null; });
+          const stack = new Error().stack;
+          Error.prepareStackTrace = undefined;
+          r(stack.filter((x) => x === "object").length);
+        }, 1));
+        const caller = await new Promise((r) => setTimeout(function cb() { r(typeof cb.caller === "function" ? viaCtor(cb.caller) : "none"); }, 1));
+        const hostile = { toString() {
+          Error.prepareStackTrace = (_e, sites) => sites.map((s) => { const f = s.getFunction(); return f ? viaCtor(f) : null; });
+          const stack = new Error().stack;
+          Error.prepareStackTrace = undefined;
+          hostile.leaks = stack.filter((x) => x === "object").length;
+          return "https://x.y/";
+        } };
+        new URL(hostile);
+        const result = await codemode.data();
+        return {
+          self,
+          globals: [setTimeout, clearTimeout, setInterval, queueMicrotask, URL, URLSearchParams, TextEncoder, TextDecoder,
+            atob, btoa, structuredClone, AbortController, AbortSignal, crypto.getRandomValues, crypto.randomUUID].map(viaCtor),
+          instances: [new URL("https://x.y"), new URLSearchParams("a=1"), new TextEncoder().encode("x"), new AbortController().signal, crypto].map(viaCtor),
+          errors: [caught(() => new URL("nope")), caught(() => atob("%%%")), caught(() => new TextDecoder("nope")),
+            caught(() => structuredClone(() => 1)), caught(() => new TextDecoder("utf-8", { fatal: true }).decode(new Uint8Array([255])))],
+          fromTimer, caller, hostileLeaks: hostile.leaks,
+          providerResult: [viaCtor(result), viaCtor(result.bytes), viaCtor(result.when)],
+        };
+      };`,
+      { data: async () => ({ bytes: new Uint8Array([1]), when: new Date(0) }) }
+    );
+    expect(out.error).toBeUndefined();
+    const r = out.result as Record<string, unknown>;
+    const leaked = JSON.stringify(r).includes('"object"');
+    expect(leaked, JSON.stringify(r)).toBe(false);
+    expect(r.errors).toEqual(Array(5).fill(["undefined", "undefined"]));
+    expect(r.fromTimer).toBe(0);
+    expect(r.hostileLeaks).toBe(0);
+  });
+});
