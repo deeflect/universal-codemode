@@ -4,17 +4,35 @@ import * as acorn from "acorn";
 
 type Node = { type: string; start: number; end: number; expression?: Node; id?: { name: string } | null };
 
+/** The source as one parenthesized function expression (`function () {}` / `async function () {}`), or null. */
+function nameless(source: string): string | null {
+  const expr = source.replace(/[;\s]+$/, "");
+  try {
+    const body = acorn.parse(`(${expr})`, { ecmaVersion: "latest" }).body as unknown as Node[];
+    return body.length === 1 && body[0].expression?.type === "FunctionExpression" ? expr : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Shape a script like the Worker's normalizeCode, but as a function body: the script is never pasted
  * inside a wrapper it could close early, and `return (` ... `)` only goes around a whole parsed expression.
  */
 function toFunctionBody(raw: string): string {
-  const source = raw.trim();
+  const trimmed = raw.trim();
+  // Same fences the Worker's normalizeCode strips.
+  const source = trimmed.match(/^```(?:js|javascript|typescript|ts|tsx|jsx)?\s*\n([\s\S]*?)```\s*$/)?.[1].trim() ?? trimmed;
   let body: Node[];
   try {
     // Script goal with top-level return and await: the same grammar V8 uses for the async function body.
     body = acorn.parse(source, { ecmaVersion: "latest", allowReturnOutsideFunction: true, allowAwaitOutsideFunction: true }).body as unknown as Node[];
-  } catch {
+  } catch (err) {
+    // acorn runs out of stack on very deep scripts; passing them on would return an uncalled function and no error.
+    if (err instanceof RangeError || /stack space|call stack/i.test(String((err as Error)?.message))) throw new Error("Script is too deeply nested or too long to analyze. Split it into smaller steps.");
+    // A nameless `function () {}` is not a statement, but it is a whole-script function expression.
+    const expr = nameless(source);
+    if (expr) return `return (${expr})()`;
     return source; // V8 reports the syntax error when it compiles the body
   }
   const last = body.at(-1);
@@ -403,7 +421,12 @@ export class NodeWorkerExecutor implements Executor {
     code: string,
     providersOrFns: ResolvedProvider[] | Record<string, (...args: unknown[]) => Promise<unknown>>
   ): Promise<ExecuteResult> {
-    const normalized = toFunctionBody(code);
+    let normalized: string;
+    try {
+      normalized = toFunctionBody(code);
+    } catch (err) {
+      return { result: undefined, error: err instanceof Error ? err.message : String(err), logs: [] };
+    }
 
     const providers = toProviderMap(providersOrFns);
     const providerNames = Object.keys(providers);

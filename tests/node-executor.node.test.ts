@@ -278,3 +278,31 @@ describe("NodeWorkerExecutor async timer callbacks", () => {
     expect(out.logs).toEqual(["before", "Uncaught Error: late", "Uncaught Error: sync", "after"]);
   });
 });
+
+describe("NodeWorkerExecutor script shapes the Worker also accepts or refuses clearly", () => {
+  it.each([
+    ["nameless async function", "async function () { return 'anon' }", "anon"],
+    ["nameless function", "function () { return 1 + 1 }", 2],
+    ["nameless function with a trailing semicolon", "async function () { return await codemode.ping() };", "pong"],
+    ["fenced script with a language", "```js\nreturn 1 + 1\n```", 2],
+    ["bare fence around an arrow", "```\nasync () => 5\n```", 5],
+    ["fence with trailing whitespace", "```typescript\nconst x = 3;\nreturn x\n```\n  ", 3],
+    // ordinary shapes next to the new ones keep working
+    ["arrow", "async () => 7", 7],
+    ["template literal body", "return `a${1}b`", "a1b"],
+    ["declaration then return", "function f() { return 9 }\nreturn f()", 9],
+    ["backticks inside a script that is not fenced", "const s = '```';\nreturn s", "```"],
+    ["moderately nested parentheses", `return ${"(".repeat(100)}1${")".repeat(100)}`, 1],
+  ])("%s", async (_name, code, expected) => {
+    const out = await new NodeWorkerExecutor(5_000).execute(code, { ping: async () => "pong" });
+    expect(out.error).toBeUndefined();
+    expect(out.result).toEqual(expected);
+  });
+
+  it("returns a clear error, not an empty result, when a script is too deep to analyze", async () => {
+    const code = `async () => { return ${"(".repeat(5000)}1${")".repeat(5000)} }`;
+    const out = await new NodeWorkerExecutor(5_000).execute(code, []);
+    expect(out.error).toMatch(/too deeply nested/);
+    expect(out.result).toBeUndefined();
+  });
+});
