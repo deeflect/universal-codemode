@@ -220,30 +220,40 @@ function normalizeSpec(raw: JsonRecord, payload: RegisterPayload): ProcessedSpec
   };
 }
 
-function assertSafeSourceUrl(sourceUrl: string): URL {
+// shortcut: checks the literal host only; a public DNS name that resolves to a private IP still passes (Workers has no DNS API).
+function isPrivateHost(host: string): boolean {
+  if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".internal")) return true;
+  if (host.startsWith("[")) {
+    // Only global unicast 2000::/3 is allowed; 2002::/16 (6to4) embeds an IPv4 address.
+    const first = parseInt(host.slice(1).split(":")[0] || "0", 16);
+    return first < 0x2000 || first > 0x3fff || first === 0x2002;
+  }
+  const v4 = host.split(".").map(Number);
+  if (v4.length !== 4 || v4.some((n, i) => !Number.isInteger(n) || String(n) !== host.split(".")[i])) return false;
+  const [a, b] = v4;
+  return (
+    a === 0 || a === 10 || a === 127 || a >= 224 ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && (b === 168 || (b === 0 && v4[2] === 0))) ||
+    (a === 198 && (b === 18 || b === 19))
+  );
+}
+
+function assertSafeSourceUrl(sourceUrl: string | URL, base?: URL): URL {
   let u: URL;
   try {
-    u = new URL(sourceUrl);
+    u = new URL(sourceUrl, base);
   } catch {
     throw new Error("Invalid sourceUrl");
   }
   if (u.protocol !== "https:" && u.protocol !== "http:") {
     throw new Error(`Unsupported sourceUrl protocol: ${u.protocol}`);
   }
-  const host = u.hostname.toLowerCase();
-  if (
-    host === "localhost" ||
-    host === "::1" ||
-    host === "[::1]" ||
-    host.endsWith(".localhost") ||
-    host.endsWith(".internal") ||
-    /^127\./.test(host) ||
-    /^10\./.test(host) ||
-    /^169\.254\./.test(host) ||
-    /^192\.168\./.test(host) ||
-    /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
-    host === "0.0.0.0"
-  ) {
+  if (u.username || u.password) throw new Error("sourceUrl must not contain credentials");
+  const host = u.hostname.toLowerCase().replace(/\.$/, "");
+  if (isPrivateHost(host)) {
     throw new Error(`Forbidden private or loopback sourceUrl host: ${host}`);
   }
   return u;
@@ -280,9 +290,20 @@ async function readTextCapped(resp: Response, maxBytes: number): Promise<string>
 }
 
 async function fetchSpec(sourceUrl: string): Promise<{ raw: JsonRecord; text: string }> {
-  const url = assertSafeSourceUrl(sourceUrl);
-  const r = await fetch(url.toString(), { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
-  if (!r.ok) throw new Error(`Failed to fetch spec from URL (${r.status})`);
+  let url = assertSafeSourceUrl(sourceUrl);
+  const signal = AbortSignal.timeout(FETCH_TIMEOUT_MS);
+  let r = await fetch(url.toString(), { signal, redirect: "manual" });
+  // Follow redirects by hand so every hop passes the private-host check.
+  for (let hop = 0; r.status >= 300 && r.status < 400 && r.headers.get("location"); hop++) {
+    await r.body?.cancel();
+    if (hop >= 3) throw new Error("Too many redirects fetching spec");
+    url = assertSafeSourceUrl(r.headers.get("location")!, url);
+    r = await fetch(url.toString(), { signal, redirect: "manual" });
+  }
+  if (!r.ok) {
+    await r.body?.cancel();
+    throw new Error(`Failed to fetch spec from URL (${r.status})`);
+  }
   const text = await readTextCapped(r, MAX_SPEC_BYTES);
   const raw = parseSpecText(text);
   return { raw, text };

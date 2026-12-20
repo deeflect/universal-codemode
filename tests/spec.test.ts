@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi, afterEach } from "vitest";
 import { ingestSpec, validateApiId } from "../src/spec.js";
 
 describe("spec ingestion", () => {
@@ -147,5 +147,54 @@ describe("spec ingestion", () => {
     await expect(
       ingestSpec({ apiId: "ssrf", sourceUrl: "http://127.0.0.1:8080/openapi.json" })
     ).rejects.toThrow(/Forbidden private or loopback/);
+  });
+
+  describe("sourceUrl SSRF guard", () => {
+    afterEach(() => vi.restoreAllMocks());
+
+    it("rejects private, loopback, link-local, metadata and IPv6-mapped hosts", async () => {
+      const fetchSpy = vi.spyOn(globalThis, "fetch");
+      for (const sourceUrl of [
+        "http://localhost./openapi.json",
+        "http://2130706433/openapi.json",
+        "http://0.0.0.1/openapi.json",
+        "http://100.64.0.1/openapi.json",
+        "http://169.254.169.254/latest/meta-data",
+        "http://metadata.google.internal/openapi.json",
+        "http://[::]/openapi.json",
+        "http://[::ffff:127.0.0.1]/openapi.json",
+        "http://[::ffff:a9fe:a9fe]/openapi.json",
+        "http://[64:ff9b::a9fe:a9fe]/openapi.json",
+        "http://[fd00::1]/openapi.json",
+        "http://[fe80::1]/openapi.json",
+        "http://user:pass@example.com/openapi.json",
+      ]) {
+        await expect(ingestSpec({ apiId: "ssrf", sourceUrl }), sourceUrl).rejects.toThrow(/Forbidden|credentials/);
+      }
+      expect(fetchSpy).not.toHaveBeenCalled();
+    });
+
+    it("does not follow a redirect to a private host", async () => {
+      const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+        new Response(null, { status: 302, headers: { location: "http://169.254.169.254/latest/meta-data" } })
+      );
+      await expect(
+        ingestSpec({ apiId: "redir", sourceUrl: "https://docs.example.com/openapi.json" })
+      ).rejects.toThrow(/Forbidden/);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(fetchSpy.mock.calls[0][1]).toMatchObject({ redirect: "manual" });
+    });
+
+    it("follows a public redirect", async () => {
+      const spec = { openapi: "3.0.0", info: { title: "R", version: "1" }, servers: [{ url: "https://api.r.test" }], paths: {} };
+      const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) =>
+        String(input).includes("old")
+          ? new Response(null, { status: 301, headers: { location: "/new/openapi.json" } })
+          : Response.json(spec)
+      );
+      const { processed } = await ingestSpec({ apiId: "moved", sourceUrl: "https://docs.example.com/old/openapi.json" });
+      expect(processed.title).toBe("R");
+      expect(String(fetchSpy.mock.calls[1][0])).toBe("https://docs.example.com/new/openapi.json");
+    });
   });
 });
