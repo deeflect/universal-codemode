@@ -25,7 +25,7 @@ function toJsonSafe(value: unknown, seen = new WeakSet<object>()): Json {
   if (typeof value !== "object") return String(value);
   if (seen.has(value)) return "[Circular]";
   seen.add(value);
-  if (Array.isArray(value)) return value.map((item) => toJsonSafe(item, seen));
+  if (Array.isArray(value)) return Array.from(value, (item) => toJsonSafe(item, seen));
   const out: { [key: string]: Json } = {};
   for (const [k, v] of Object.entries(value)) {
     if (v !== undefined && typeof v !== "function" && typeof v !== "symbol") {
@@ -39,7 +39,7 @@ const serializedSize = (v: Json): number => JSON.stringify(v).length;
 
 /** Compute exact compact JSON.stringify length for every node in one bottom-up pass. */
 function measureJson(value: Json, sizes: WeakMap<object, number>): number {
-  if (value === null) return 4;
+  if (value === null || value === undefined) return 4;
   if (typeof value === "boolean") return value ? 4 : 5;
   if (typeof value === "number") return String(value).length;
   if (typeof value === "string") return JSON.stringify(value).length;

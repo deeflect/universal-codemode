@@ -400,12 +400,12 @@ export interface NodeWorkerExecutorOptions {
 
 export const DEFAULT_WORKER_RESOURCE_LIMITS: Readonly<
   Required<Pick<ResourceLimits, "maxOldGenerationSizeMb" | "maxYoungGenerationSizeMb" | "codeRangeSizeMb" | "stackSizeMb">>
-> = {
+> = Object.freeze({
   maxOldGenerationSizeMb: 128,
   maxYoungGenerationSizeMb: 32,
   codeRangeSizeMb: 16,
   stackSizeMb: 4,
-};
+});
 
 function toProviderMap(
   providersOrFns: ResolvedProvider[] | Record<string, (...args: unknown[]) => Promise<unknown>>

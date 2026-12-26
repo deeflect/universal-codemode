@@ -78,6 +78,20 @@ describe("formatCodeResult truncation hardening", () => {
     expect(full.length).toBeGreaterThan(100);
     expect(JSON.parse(full)).toEqual(many);
   });
+
+  it("normalizes sparse array holes to null without throwing", () => {
+    const sparse = [1, , 3];
+    const sparseOut = formatCodeResult(sparse, 100, true);
+    expect(JSON.parse(sparseOut)).toEqual([1, null, 3]);
+
+    const emptySlotsOut = formatCodeResult(new Array(5), 100, true);
+    expect(JSON.parse(emptySlotsOut)).toEqual([null, null, null, null, null]);
+
+    const deleted = [10, 20, 30];
+    delete deleted[1];
+    const deletedOut = formatCodeResult(deleted, 100, true);
+    expect(JSON.parse(deletedOut)).toEqual([10, null, 30]);
+  });
 });
 
 describe("NodeWorkerExecutor prototype-chain RPC hardening", () => {
