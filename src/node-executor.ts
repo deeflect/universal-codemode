@@ -1,4 +1,4 @@
-import { Worker } from "node:worker_threads";
+import { Worker, type ResourceLimits } from "node:worker_threads";
 import type { ExecuteResult, Executor, ResolvedProvider } from "@cloudflare/codemode";
 import * as acorn from "acorn";
 
@@ -394,15 +394,43 @@ parentPort.on("message", (msg) => {
 sandbox.run(workerData.code);
 `;
 
+export interface NodeWorkerExecutorOptions {
+  resourceLimits?: ResourceLimits;
+}
+
+export const DEFAULT_WORKER_RESOURCE_LIMITS: Readonly<
+  Required<Pick<ResourceLimits, "maxOldGenerationSizeMb" | "maxYoungGenerationSizeMb" | "codeRangeSizeMb" | "stackSizeMb">>
+> = {
+  maxOldGenerationSizeMb: 128,
+  maxYoungGenerationSizeMb: 32,
+  codeRangeSizeMb: 16,
+  stackSizeMb: 4,
+};
+
 function toProviderMap(
   providersOrFns: ResolvedProvider[] | Record<string, (...args: unknown[]) => Promise<unknown>>
 ): Record<string, Record<string, (...args: unknown[]) => Promise<unknown>>> {
+  const out: Record<string, Record<string, (...args: unknown[]) => Promise<unknown>>> = Object.create(null);
   if (Array.isArray(providersOrFns)) {
-    const out: Record<string, Record<string, (...args: unknown[]) => Promise<unknown>>> = {};
     for (const p of providersOrFns) out[p.name] = p.fns;
     return out;
   }
-  return { codemode: providersOrFns };
+  out.codemode = providersOrFns;
+  return out;
+}
+
+/** Resolve an RPC provider method via own properties only, preventing prototype-chain dispatch. */
+export function resolveProviderMethod(
+  providers: Record<string, Record<string, (...args: unknown[]) => Promise<unknown>>>,
+  providerName: unknown,
+  method: unknown
+): ((...args: unknown[]) => Promise<unknown>) | undefined {
+  if (typeof providerName !== "string" || typeof method !== "string") return undefined;
+  if (!Object.hasOwn(providers, providerName)) return undefined;
+  const provider = providers[providerName];
+  if (!provider || typeof provider !== "object" || !Object.hasOwn(provider, method)) return undefined;
+  const fn = provider[method];
+  return typeof fn === "function" ? fn : undefined;
 }
 
 /**
@@ -415,7 +443,17 @@ function toProviderMap(
  * calls `worker.terminate()` on timeout to stop synchronous infinite loops.
  */
 export class NodeWorkerExecutor implements Executor {
-  constructor(private readonly timeoutMs = 10_000) {}
+  readonly resourceLimits: Readonly<ResourceLimits>;
+
+  constructor(
+    private readonly timeoutMs = 10_000,
+    options?: NodeWorkerExecutorOptions
+  ) {
+    this.resourceLimits = Object.freeze({
+      ...DEFAULT_WORKER_RESOURCE_LIMITS,
+      ...options?.resourceLimits,
+    });
+  }
 
   async execute(
     code: string,
@@ -433,11 +471,18 @@ export class NodeWorkerExecutor implements Executor {
 
     return new Promise<ExecuteResult>((resolve) => {
       let settled = false;
-      const worker = new Worker(WORKER_HARNESS, {
-        eval: true,
-        env: {},
-        workerData: { code: normalized, providers: providerNames, harness: SANDBOX_HARNESS },
-      });
+      let worker: Worker;
+      try {
+        worker = new Worker(WORKER_HARNESS, {
+          eval: true,
+          env: {},
+          workerData: { code: normalized, providers: providerNames, harness: SANDBOX_HARNESS },
+          resourceLimits: { ...this.resourceLimits },
+        });
+      } catch (err) {
+        resolve({ result: undefined, error: err instanceof Error ? err.message : String(err), logs: [] });
+        return;
+      }
 
       const finish = (out: ExecuteResult) => {
         if (settled) return;
@@ -467,14 +512,19 @@ export class NodeWorkerExecutor implements Executor {
 
         if (msg.type === "rpc-req") {
           const id = msg.id as number;
-          const providerName = msg.provider as string;
-          const method = msg.method as string;
-          const fn = providers[providerName]?.[method];
+          const providerName = msg.provider;
+          const method = msg.method;
+          if (typeof providerName !== "string" || typeof method !== "string") {
+            worker.postMessage({ type: "rpc-res", id, error: "Invalid RPC request" });
+            return;
+          }
+          const fn = resolveProviderMethod(providers, providerName, method);
           if (!fn) {
             worker.postMessage({ type: "rpc-res", id, error: `Unknown ${providerName} function: ${method}` });
             return;
           }
-          Promise.resolve(fn(msg.input))
+          Promise.resolve()
+            .then(() => fn(msg.input))
             .then((result) => {
               if (!settled) worker.postMessage({ type: "rpc-res", id, result });
             })
@@ -490,8 +540,14 @@ export class NodeWorkerExecutor implements Executor {
         }
       });
 
-      worker.on("error", (err) => {
-        finish({ result: undefined, error: err instanceof Error ? err.message : String(err), logs: [] });
+      worker.on("error", (err: Error & { code?: string }) => {
+        const message =
+          err?.code === "ERR_WORKER_OUT_OF_MEMORY"
+            ? `Execution exceeded memory limit: ${err.message}`
+            : err instanceof Error
+              ? err.message
+              : String(err);
+        finish({ result: undefined, error: message, logs: [] });
       });
 
       worker.on("exit", (exitCode) => {
