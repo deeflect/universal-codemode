@@ -107,4 +107,153 @@ describe("Worker HTTP routes", () => {
     expect(raw).toContain("search");
     expect(raw).toContain("execute");
   });
+
+  it("rejects private, metadata, and non-HTTP baseUrl/sourceUrl/allowedHosts in POST /register-processed", async () => {
+    const authHeaders = { authorization: "Bearer test-admin-secret", "content-type": "application/json" };
+    const makeSpec = (baseUrl: string, allowedHosts?: string[]) => ({
+      apiId: "ssrf-proc",
+      title: "SSRF Test",
+      version: "1",
+      baseUrl,
+      ...(allowedHosts ? { allowedHosts } : {}),
+      operations: [],
+      operationMap: {},
+      paths: {},
+      schemas: {},
+    });
+
+    for (const baseUrl of [
+      "http://169.254.169.254/latest/meta-data",
+      "http://127.0.0.1:8080",
+      "http://10.0.0.1",
+      "http://[::1]:8080",
+      "http://[::ffff:127.0.0.1]",
+      "http://localhost:3000",
+      "http://printer.local",
+      "http://metadata.google.internal",
+      "file:///etc/passwd",
+    ]) {
+      const res = await SELF.fetch("https://cm.dee.ad/register-processed", {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ spec: makeSpec(baseUrl) }),
+      });
+      expect(res.status, baseUrl).toBe(400);
+      const body = (await res.json()) as { error: string };
+      expect(body.error, baseUrl).toMatch(/Forbidden|Unsupported/);
+    }
+
+    // Private sourceUrl on body or spec is also rejected.
+    const badBodySrc = await SELF.fetch("https://cm.dee.ad/register-processed", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        spec: makeSpec("https://api.example.com"),
+        sourceUrl: "http://169.254.169.254/spec.json",
+      }),
+    });
+    expect(badBodySrc.status).toBe(400);
+
+    const badSpecSrc = await SELF.fetch("https://cm.dee.ad/register-processed", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        spec: { ...makeSpec("https://api.example.com"), sourceUrl: "http://127.0.0.1/spec.json" },
+      }),
+    });
+    expect(badSpecSrc.status).toBe(400);
+
+    // Private allowedHosts entry is rejected even with a public baseUrl.
+    const badAllow = await SELF.fetch("https://cm.dee.ad/register-processed", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        spec: makeSpec("https://api.example.com", ["api.example.com", "169.254.169.254"]),
+      }),
+    });
+    expect(badAllow.status).toBe(400);
+  });
+
+  it("redacts sourceUrl and objectKey on public GET /apis, reveals them to admin, and bounds KV read concurrency", async () => {
+    const reg = await SELF.fetch("https://cm.dee.ad/register-processed", {
+      method: "POST",
+      headers: { authorization: "Bearer test-admin-secret", "content-type": "application/json" },
+      body: JSON.stringify({
+        spec: {
+          apiId: "redacted-api",
+          title: "Redacted API",
+          version: "1.0.0",
+          baseUrl: "https://api.example.com",
+          allowedHosts: ["api.example.com"],
+          operations: [],
+          operationMap: {},
+          paths: {},
+          schemas: {},
+        },
+        sourceUrl: "https://docs.example.com/private/openapi.json?token=secret",
+      }),
+    });
+    expect(reg.status).toBe(200);
+
+    // Unauthenticated / wrong token: sourceUrl and objectKey are redacted.
+    const publicRes = await SELF.fetch("https://cm.dee.ad/apis");
+    expect(publicRes.status).toBe(200);
+    const publicBody = (await publicRes.json()) as { apis: Array<Record<string, unknown>> };
+    const pubEntry = publicBody.apis.find((a) => a.apiId === "redacted-api");
+    expect(pubEntry).toBeDefined();
+    expect(pubEntry).not.toHaveProperty("sourceUrl");
+    expect(pubEntry).not.toHaveProperty("objectKey");
+
+    // Admin token: full metadata including sourceUrl is returned.
+    const adminRes = await SELF.fetch("https://cm.dee.ad/apis", {
+      headers: { authorization: "Bearer test-admin-secret" },
+    });
+    expect(adminRes.status).toBe(200);
+    const adminBody = (await adminRes.json()) as { apis: Array<Record<string, unknown>> };
+    const adminEntry = adminBody.apis.find((a) => a.apiId === "redacted-api");
+    expect(adminEntry?.sourceUrl).toBe("https://docs.example.com/private/openapi.json?token=secret");
+    expect(adminEntry?.objectKey).toBe("apis/redacted-api/spec.json");
+
+    // Bounded concurrency batching: 25 KV keys must never exceed 10 concurrent gets.
+    const totalKeys = 25;
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const mockKeys = Array.from({ length: totalKeys }, (_, i) => ({
+      name: `api:svc-${String(i).padStart(2, "0")}:meta`,
+    }));
+
+    const mockCache = {
+      list: async () => ({ keys: mockKeys, list_complete: true, cacheStatus: null }),
+      get: async (key: string) => {
+        inFlight++;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        await new Promise((r) => setTimeout(r, 5));
+        inFlight--;
+        const apiId = key.slice(4, -5);
+        return JSON.stringify({
+          apiId,
+          title: apiId,
+          version: "1",
+          baseUrl: "https://api.example.com",
+          allowedHosts: ["api.example.com"],
+          authHeaderName: "authorization",
+          authPrefix: "Bearer ",
+          objectKey: `apis/${apiId}/spec.json`,
+          sourceUrl: `https://docs.example.com/${apiId}.json`,
+        });
+      },
+    } as unknown as KVNamespace;
+
+    const batchEnv: Env = { ...(env as unknown as Env), SPEC_CACHE: mockCache };
+    const ctx = { waitUntil: () => {}, passThroughOnException: () => {} } as unknown as ExecutionContext;
+    const batchRes = await worker.fetch(new Request("https://cm.dee.ad/apis"), batchEnv, ctx);
+    expect(batchRes.status).toBe(200);
+    const batchBody = (await batchRes.json()) as { apis: Array<{ apiId: string; sourceUrl?: string }> };
+    expect(batchBody.apis).toHaveLength(totalKeys);
+    expect(batchBody.apis[0].apiId).toBe("svc-00");
+    expect(batchBody.apis[totalKeys - 1].apiId).toBe("svc-24");
+    expect(batchBody.apis.every((a) => a.sourceUrl === undefined)).toBe(true);
+    expect(maxInFlight).toBeGreaterThan(1);
+    expect(maxInFlight).toBeLessThanOrEqual(10);
+  });
 });

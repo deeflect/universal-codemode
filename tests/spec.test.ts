@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
-import { ingestSpec, validateApiId } from "../src/spec.js";
+import { deriveBaseUrl, ingestSpec, isPrivateHost, validateApiId } from "../src/spec.js";
 
 describe("spec ingestion", () => {
   it("normalizes operation map and resolves local refs", async () => {
@@ -195,6 +195,98 @@ describe("spec ingestion", () => {
       const { processed } = await ingestSpec({ apiId: "moved", sourceUrl: "https://docs.example.com/old/openapi.json" });
       expect(processed.title).toBe("R");
       expect(String(fetchSpy.mock.calls[1][0])).toBe("https://docs.example.com/new/openapi.json");
+    });
+  });
+
+  describe("isPrivateHost and deriveBaseUrl SSRF guards", () => {
+    it("classifies private, loopback, metadata, numeric, local, and IPv6 edge cases correctly", () => {
+      for (const host of [
+        "169.254.169.254",
+        "127.0.0.1",
+        "10.0.0.1",
+        "172.16.0.1",
+        "192.168.1.1",
+        "100.64.0.1",
+        "0.0.0.0",
+        "2130706433",
+        "0x7f000001",
+        "0177.0.0.1",
+        "127.1",
+        "[::1]",
+        "::1",
+        "[::ffff:127.0.0.1]",
+        "::ffff:127.0.0.1",
+        "[::ffff:a9fe:a9fe]",
+        "[64:ff9b::a9fe:a9fe]",
+        "[fd00::1]",
+        "[fe80::1]",
+        "[fe80::1%eth0]",
+        "[2002:7f00:1::1]",
+        "[2001:db8::1]",
+        "localhost",
+        "localhost.",
+        "sub.localhost",
+        "metadata.google.internal",
+        "service.local",
+        "metadata",
+      ]) {
+        expect(isPrivateHost(host), host).toBe(true);
+      }
+
+      for (const host of ["api.example.com", "1.1.1.1", "93.184.216.34", "[2606:4700:4700::1111]"]) {
+        expect(isPrivateHost(host), host).toBe(false);
+      }
+    });
+
+    it("rejects private, metadata, and non-HTTP baseUrls in deriveBaseUrl and ingestSpec", async () => {
+      const unsafeUrls = [
+        "http://169.254.169.254/latest/meta-data",
+        "http://127.0.0.1:8080",
+        "http://10.0.0.1/api",
+        "http://[::1]:8080",
+        "http://[::ffff:127.0.0.1]/api",
+        "http://localhost:3000",
+        "http://service.local/api",
+        "http://metadata.google.internal/computeMetadata/v1",
+        "http://2130706433/admin",
+        "file:///etc/passwd",
+        "ftp://api.example.com/v1",
+        "https://user:pass@api.example.com/v1",
+      ];
+
+      for (const url of unsafeUrls) {
+        expect(
+          () => deriveBaseUrl({ openapi: "3.0.0", paths: {} }, { apiId: "bad", baseUrl: url }),
+          `payload.baseUrl=${url}`
+        ).toThrow(/Forbidden|Unsupported|credentials|Invalid/);
+
+        expect(
+          () => deriveBaseUrl({ openapi: "3.0.0", servers: [{ url }], paths: {} }, { apiId: "bad" }),
+          `servers[0].url=${url}`
+        ).toThrow(/Forbidden|Unsupported|credentials|Invalid/);
+      }
+
+      // Swagger 2.0 host/schemes path
+      expect(() =>
+        deriveBaseUrl({ swagger: "2.0", schemes: ["http"], host: "169.254.169.254", paths: {} }, { apiId: "bad" })
+      ).toThrow(/Forbidden/);
+      expect(() =>
+        deriveBaseUrl({ swagger: "2.0", schemes: ["file"], host: "api.example.com", paths: {} }, { apiId: "bad" })
+      ).toThrow(/Unsupported/);
+
+      // Inline spec with unsafe allowedHosts or unsafe sourceUrl
+      const validSpec = {
+        openapi: "3.0.0",
+        info: { title: "Valid", version: "1" },
+        servers: [{ url: "https://api.example.com" }],
+        paths: {},
+      };
+      await expect(
+        ingestSpec({ apiId: "bad-allow", spec: validSpec, allowedHosts: ["api.example.com", "127.0.0.1"] })
+      ).rejects.toThrow(/Forbidden/);
+      await expect(
+        ingestSpec({ apiId: "bad-src", spec: validSpec, sourceUrl: "http://169.254.169.254/spec.json" })
+      ).rejects.toThrow(/Forbidden/);
     });
   });
 });

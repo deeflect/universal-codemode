@@ -1,3 +1,4 @@
+import { assertSafeHttpUrl, isPrivateHost } from "./spec.js";
 import type { ApiMetadata, AuthCredential, ProcessedSpec } from "./types.js";
 
 const ALLOWED_METHODS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"]);
@@ -22,7 +23,7 @@ export interface ApiRequestLimits {
   fetchImpl?: typeof fetch;
 }
 
-function buildTargetUrl(
+export function buildTargetUrl(
   baseUrl: string,
   rawPath: string,
   allowedHosts: string[],
@@ -32,7 +33,7 @@ function buildTargetUrl(
     throw new Error("Path must be relative to the API baseUrl (schemes and protocol-relative URLs are forbidden)");
   }
 
-  const base = new URL(baseUrl);
+  const base = assertSafeHttpUrl(baseUrl, "baseUrl");
   const basePath = base.pathname.replace(/\/$/, "");
   const normalizedPath = rawPath.startsWith("/") ? rawPath : `/${rawPath}`;
 
@@ -41,7 +42,10 @@ function buildTargetUrl(
   const pathOnly = qIndex >= 0 ? normalizedPath.slice(0, qIndex) : normalizedPath;
   const inlineQuery = qIndex >= 0 ? normalizedPath.slice(qIndex + 1) : "";
 
-  const target = new URL(`${base.origin}${basePath}${pathOnly}${inlineQuery ? `?${inlineQuery}` : ""}`);
+  const target = assertSafeHttpUrl(
+    `${base.origin}${basePath}${pathOnly}${inlineQuery ? `?${inlineQuery}` : ""}`,
+    "target URL"
+  );
 
   if (target.protocol !== "https:" && !(base.protocol === "http:" && target.protocol === "http:")) {
     throw new Error(`Forbidden protocol: ${target.protocol}`);
@@ -53,8 +57,13 @@ function buildTargetUrl(
     throw new Error("Path traversal outside API basePath is forbidden");
   }
 
-  const allowed = allowedHosts.map((h) => h.toLowerCase());
-  if (!allowed.includes(target.hostname.toLowerCase())) {
+  const targetHost = target.hostname.toLowerCase().replace(/\.+$/, "");
+  if (isPrivateHost(targetHost)) {
+    throw new Error(`Forbidden private or loopback host: ${targetHost}`);
+  }
+
+  const allowed = allowedHosts.map((h) => h.trim().toLowerCase().replace(/\.+$/, ""));
+  if (!allowed.includes(targetHost)) {
     throw new Error(`Forbidden host: ${target.hostname}. Allowed: ${allowedHosts.join(", ")}`);
   }
 

@@ -1,5 +1,5 @@
-import { describe, it, expect } from "vitest";
-import { makeApiRequestFunction } from "../src/request.js";
+import { describe, it, expect, vi } from "vitest";
+import { buildTargetUrl, makeApiRequestFunction } from "../src/request.js";
 import type { ApiMetadata, ProcessedSpec } from "../src/types.js";
 
 const SPEC: ProcessedSpec = {
@@ -107,5 +107,33 @@ describe("makeApiRequestFunction", () => {
     expect(first.truncatedBody).toBe(true);
 
     await expect(req({ method: "GET", path: "/big" })).rejects.toThrow(/Exceeded request budget/);
+  });
+
+  it("blocks private, loopback, metadata, and non-HTTP baseUrls in buildTargetUrl and makeApiRequestFunction even if allowlisted", async () => {
+    const cases: Array<{ baseUrl: string; host: string }> = [
+      { baseUrl: "http://169.254.169.254", host: "169.254.169.254" },
+      { baseUrl: "http://127.0.0.1:8080", host: "127.0.0.1" },
+      { baseUrl: "http://10.0.0.1/api", host: "10.0.0.1" },
+      { baseUrl: "http://[::1]:8080", host: "[::1]" },
+      { baseUrl: "http://[::ffff:127.0.0.1]", host: "[::ffff:7f00:1]" },
+      { baseUrl: "http://localhost:3000", host: "localhost" },
+      { baseUrl: "http://service.local", host: "service.local" },
+      { baseUrl: "http://metadata.google.internal", host: "metadata.google.internal" },
+      { baseUrl: "http://2130706433", host: "127.0.0.1" },
+      { baseUrl: "file:///etc/passwd", host: "" },
+    ];
+
+    const fetchSpy = vi.fn<typeof fetch>();
+
+    for (const { baseUrl, host } of cases) {
+      expect(() => buildTargetUrl(baseUrl, "/test", [host]), baseUrl).toThrow(/Forbidden|Unsupported/);
+
+      const poisonedSpec: ProcessedSpec = { ...SPEC, baseUrl, allowedHosts: [host] };
+      const poisonedMeta: ApiMetadata = { ...META, baseUrl, allowedHosts: [host] };
+      const req = makeApiRequestFunction(poisonedSpec, poisonedMeta, null, 5, { fetchImpl: fetchSpy });
+      await expect(req({ method: "GET", path: "/test" }), baseUrl).rejects.toThrow(/Forbidden|Unsupported/);
+    }
+
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 });

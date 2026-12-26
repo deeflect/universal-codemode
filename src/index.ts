@@ -2,7 +2,7 @@ import { Hono } from "hono";
 import { createMcpHandler } from "@modelcontextprotocol/server";
 import { createWorkerExecutor } from "./executor.js";
 import { createMcpServer, SERVER_VERSION } from "./mcp.js";
-import { ingestSpec, refreshCatalogEntry, validateApiId } from "./spec.js";
+import { assertSafeHttpUrl, ingestSpec, isPrivateHost, refreshCatalogEntry, validateApiId } from "./spec.js";
 import type { ApiMetadata, AuthCredential, Env, ProcessedSpec, RegisterPayload } from "./types.js";
 import { LANDING_HTML } from "./landing.js";
 import { OG_IMAGE_B64 } from "./og-image.js";
@@ -82,6 +82,32 @@ async function requireAdmin(request: Request, env: Env): Promise<boolean> {
   return diff === 0;
 }
 
+const KV_LIST_CONCURRENCY = 10;
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  fn: (item: T) => Promise<R>
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(Math.max(1, concurrency), items.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIndex < items.length) {
+        const i = nextIndex++;
+        results[i] = await fn(items[i]);
+      }
+    })
+  );
+  return results;
+}
+
+function toPublicApiMetadata(meta: ApiMetadata): Omit<ApiMetadata, "sourceUrl" | "objectKey"> {
+  const { sourceUrl: _sourceUrl, objectKey: _objectKey, ...publicMeta } = meta;
+  return publicMeta;
+}
+
 async function listApis(env: Env): Promise<ApiMetadata[]> {
   const keys: string[] = [];
   let cursor: string | undefined;
@@ -93,12 +119,10 @@ async function listApis(env: Env): Promise<ApiMetadata[]> {
     cursor = page.list_complete ? undefined : page.cursor;
   } while (cursor);
 
-  const apis = await Promise.all(
-    keys.map(async (key) => {
-      const raw = await env.SPEC_CACHE.get(key);
-      return raw ? (JSON.parse(raw) as ApiMetadata) : null;
-    })
-  );
+  const apis = await mapWithConcurrency(keys, KV_LIST_CONCURRENCY, async (key) => {
+    const raw = await env.SPEC_CACHE.get(key);
+    return raw ? (JSON.parse(raw) as ApiMetadata) : null;
+  });
   return (apis.filter(Boolean) as ApiMetadata[]).sort((a, b) => a.apiId.localeCompare(b.apiId));
 }
 
@@ -183,7 +207,8 @@ app.post("/register-processed", async (c) => {
 
   try {
     const body = (await c.req.json()) as {
-      spec: ProcessedSpec;
+      spec: ProcessedSpec & { sourceUrl?: string };
+      sourceUrl?: string;
       auth?: { headerName?: string; prefix?: string; optional?: boolean };
     };
     const spec = body.spec;
@@ -191,9 +216,35 @@ app.post("/register-processed", async (c) => {
       return c.json({ error: "Invalid processed spec" }, 400);
     }
     validateApiId(spec.apiId);
-    const parsedBase = new URL(spec.baseUrl);
+    const parsedBase = assertSafeHttpUrl(spec.baseUrl, "baseUrl");
+    if (body.sourceUrl !== undefined && body.sourceUrl !== "") {
+      if (typeof body.sourceUrl !== "string") return c.json({ error: "Invalid sourceUrl" }, 400);
+      assertSafeHttpUrl(body.sourceUrl, "sourceUrl");
+    }
+    if (spec.sourceUrl !== undefined && spec.sourceUrl !== "") {
+      if (typeof spec.sourceUrl !== "string") return c.json({ error: "Invalid sourceUrl" }, 400);
+      assertSafeHttpUrl(spec.sourceUrl, "sourceUrl");
+    }
+    const rawSourceUrl = body.sourceUrl || spec.sourceUrl;
+    const validatedSourceUrl = rawSourceUrl ? assertSafeHttpUrl(rawSourceUrl, "sourceUrl").toString() : undefined;
 
-    const text = JSON.stringify(spec);
+    const normalizedBaseUrl = parsedBase.toString().replace(/\/$/, "");
+    const allowedHosts = (spec.allowedHosts?.length ? spec.allowedHosts : [parsedBase.hostname]).map((h) =>
+      h.trim().toLowerCase().replace(/\.+$/, "")
+    );
+    for (const host of allowedHosts) {
+      if (isPrivateHost(host)) {
+        throw new Error(`Forbidden private or loopback allowedHosts entry: ${host}`);
+      }
+    }
+
+    const { sourceUrl: _specSourceUrl, ...specWithoutSourceUrl } = spec;
+    const sanitizedSpec: ProcessedSpec = {
+      ...specWithoutSourceUrl,
+      baseUrl: normalizedBaseUrl,
+      allowedHosts,
+    };
+    const text = JSON.stringify(sanitizedSpec);
     const hashBytes = await sha256Bytes(text);
     const specHash = [...hashBytes].map((b) => b.toString(16).padStart(2, "0")).join("");
 
@@ -201,12 +252,13 @@ app.post("/register-processed", async (c) => {
       apiId: spec.apiId,
       title: spec.title || spec.apiId,
       version: spec.version || "1.0",
-      baseUrl: parsedBase.toString().replace(/\/$/, ""),
-      allowedHosts: (spec.allowedHosts?.length ? spec.allowedHosts : [parsedBase.hostname]).map((h) => h.toLowerCase()),
+      baseUrl: normalizedBaseUrl,
+      allowedHosts,
       authHeaderName: body.auth?.headerName ?? "authorization",
       authPrefix: body.auth?.prefix ?? "Bearer ",
       authOptional: body.auth?.optional,
       objectKey: `apis/${spec.apiId}/spec.json`,
+      ...(validatedSourceUrl ? { sourceUrl: validatedSourceUrl } : {}),
       specHash,
       endpointCount: spec.operations.length,
     };
@@ -222,7 +274,11 @@ app.post("/register-processed", async (c) => {
   }
 });
 
-app.get("/apis", async (c) => c.json({ apis: await listApis(c.env) }));
+app.get("/apis", async (c) => {
+  const isAdmin = await requireAdmin(c.req.raw, c.env);
+  const apis = await listApis(c.env);
+  return c.json({ apis: isAdmin ? apis : apis.map(toPublicApiMetadata) });
+});
 
 app.options("/mcp", () => withCorsHeaders(new Response(null, { status: 204 })));
 

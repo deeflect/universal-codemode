@@ -120,19 +120,20 @@ function mergeParameters(
   return [...byKey.values()];
 }
 
-function deriveBaseUrl(raw: JsonRecord, payload: RegisterPayload): string {
+export function deriveBaseUrl(raw: JsonRecord, payload: RegisterPayload): string {
   if (payload.baseUrl) {
-    return new URL(payload.baseUrl).toString().replace(/\/$/, "");
+    return assertSafeHttpUrl(payload.baseUrl, "baseUrl").toString().replace(/\/$/, "");
   }
 
   const serverUrl = (raw.servers as JsonRecord[] | undefined)?.[0]?.url;
   if (typeof serverUrl === "string" && serverUrl.length > 0) {
+    let resolved: URL;
     try {
-      const resolved = payload.sourceUrl ? new URL(serverUrl, payload.sourceUrl) : new URL(serverUrl);
-      return resolved.toString().replace(/\/$/, "");
+      resolved = payload.sourceUrl ? new URL(serverUrl, payload.sourceUrl) : new URL(serverUrl);
     } catch {
       throw new Error(`Invalid servers[0].url '${serverUrl}'. Provide payload.baseUrl explicitly.`);
     }
+    return assertSafeHttpUrl(resolved, "baseUrl").toString().replace(/\/$/, "");
   }
 
   // Swagger 2.0 fallback: schemes + host + basePath
@@ -140,7 +141,7 @@ function deriveBaseUrl(raw: JsonRecord, payload: RegisterPayload): string {
     const schemes = Array.isArray(raw.schemes) ? raw.schemes : [];
     const scheme = typeof schemes[0] === "string" ? schemes[0] : "https";
     const basePath = typeof raw.basePath === "string" ? raw.basePath : "";
-    return new URL(`${scheme}://${raw.host}${basePath}`).toString().replace(/\/$/, "");
+    return assertSafeHttpUrl(`${scheme}://${raw.host}${basePath}`, "baseUrl").toString().replace(/\/$/, "");
   }
 
   throw new Error("Missing baseUrl. Provide payload.baseUrl, OpenAPI servers[0].url, or Swagger host.");
@@ -162,8 +163,13 @@ function normalizeSpec(raw: JsonRecord, payload: RegisterPayload): ProcessedSpec
   const baseUrl = deriveBaseUrl(raw, payload);
 
   const allowedHosts = (payload.allowedHosts?.length ? payload.allowedHosts : [new URL(baseUrl).hostname]).map((h) =>
-    h.toLowerCase()
+    h.trim().toLowerCase().replace(/\.+$/, "")
   );
+  for (const host of allowedHosts) {
+    if (isPrivateHost(host)) {
+      throw new Error(`Forbidden private or loopback allowedHosts entry: ${host}`);
+    }
+  }
 
   const paths = raw.paths as Record<string, JsonRecord>;
   const operations: NormalizedOperation[] = [];
@@ -220,46 +226,147 @@ function normalizeSpec(raw: JsonRecord, payload: RegisterPayload): ProcessedSpec
   };
 }
 
+function parseIPv4Part(part: string): number | null {
+  if (!part) return null;
+  if (/^0[xX][0-9a-fA-F]+$/.test(part)) return Number.parseInt(part.slice(2), 16);
+  if (/^0[0-7]+$/.test(part)) return Number.parseInt(part, 8);
+  if (/^(0|[1-9][0-9]*)$/.test(part)) return Number.parseInt(part, 10);
+  return null;
+}
+
+function parseIPv4(host: string): [number, number, number, number] | null {
+  const parts = host.split(".");
+  if (parts.length === 0 || parts.length > 4) return null;
+  const nums: number[] = [];
+  for (const p of parts) {
+    const n = parseIPv4Part(p);
+    if (n === null || !Number.isSafeInteger(n) || n < 0) return null;
+    nums.push(n);
+  }
+  const last = nums[nums.length - 1];
+  const maxLast = 256 ** (5 - nums.length) - 1;
+  if (last > maxLast) return null;
+  for (let i = 0; i < nums.length - 1; i++) {
+    if (nums[i] > 255) return null;
+  }
+  let ip = last;
+  for (let i = 0; i < nums.length - 1; i++) {
+    ip += nums[i] * 256 ** (3 - i);
+  }
+  return [(ip >>> 24) & 0xff, (ip >>> 16) & 0xff, (ip >>> 8) & 0xff, ip & 0xff];
+}
+
+function parseIPv6Head(raw: string): [number, number] | null {
+  const inner = raw.startsWith("[") && raw.endsWith("]") ? raw.slice(1, -1) : raw;
+  if (!inner || inner.includes("%")) return null;
+  const halves = inner.split("::");
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(":") : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
+
+  const expandHextets = (parts: string[]): number[] | null => {
+    const out: number[] = [];
+    for (let i = 0; i < parts.length; i++) {
+      const p = parts[i];
+      if (p.includes(".")) {
+        if (i !== parts.length - 1) return null;
+        const v4 = parseIPv4(p);
+        if (!v4) return null;
+        out.push((v4[0] << 8) | v4[1], (v4[2] << 8) | v4[3]);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/i.test(p)) return null;
+        out.push(Number.parseInt(p, 16));
+      }
+    }
+    return out;
+  };
+
+  const l = expandHextets(left);
+  const r = expandHextets(right);
+  if (!l || !r) return null;
+  if (halves.length === 1) {
+    if (l.length !== 8) return null;
+    return [l[0], l[1]];
+  }
+  const missing = 8 - (l.length + r.length);
+  if (missing < 1) return null;
+  const full = [...l, ...new Array<number>(missing).fill(0), ...r];
+  return [full[0], full[1]];
+}
+
 // Checks the literal host. A public name that resolves to a private IP is refused at connect time by the
 // deployed Worker's edge on every fetch, so every manual redirect hop too (530, error 1016; see
 // developers.cloudflare.com/workers/runtime-apis/fetch/#outbound-fetch-ip-protections).
 // shortcut: local `cf dev` workerd does not enforce that; never register untrusted sourceUrls against a dev server.
-function isPrivateHost(host: string): boolean {
-  if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".internal")) return true;
-  if (host.startsWith("[")) {
-    // Only global unicast 2000::/3 is allowed; 2002::/16 (6to4) embeds an IPv4 address.
-    const first = parseInt(host.slice(1).split(":")[0] || "0", 16);
-    return first < 0x2000 || first > 0x3fff || first === 0x2002;
+export function isPrivateHost(host: string): boolean {
+  const h = host.trim().toLowerCase().replace(/\.+$/, "");
+  if (!h) return true;
+  if (
+    h === "localhost" ||
+    h.endsWith(".localhost") ||
+    h === "internal" ||
+    h.endsWith(".internal") ||
+    h === "local" ||
+    h.endsWith(".local") ||
+    h.endsWith(".localdomain") ||
+    h.endsWith(".home.arpa")
+  ) {
+    return true;
   }
-  const v4 = host.split(".").map(Number);
-  if (v4.length !== 4 || v4.some((n, i) => !Number.isInteger(n) || String(n) !== host.split(".")[i])) return false;
-  const [a, b] = v4;
-  return (
-    a === 0 || a === 10 || a === 127 || a >= 224 ||
-    (a === 100 && b >= 64 && b <= 127) ||
-    (a === 169 && b === 254) ||
-    (a === 172 && b >= 16 && b <= 31) ||
-    (a === 192 && (b === 168 || (b === 0 && v4[2] === 0))) ||
-    (a === 198 && (b === 18 || b === 19))
-  );
+  if (h.startsWith("[") || h.includes(":")) {
+    const head = parseIPv6Head(h);
+    if (!head) return true; // Fail closed on malformed IPv6 or zone IDs
+    const [h0, h1] = head;
+    // Only global unicast 2000::/3 is allowed, excluding 6to4 (2002::/16),
+    // Teredo (2001::/32), benchmarking (2001:2::/48), and documentation (2001:db8::/32).
+    if (h0 < 0x2000 || h0 > 0x3fff) return true;
+    if (h0 === 0x2002) return true;
+    if (h0 === 0x2001 && (h1 === 0x0000 || h1 === 0x0002 || h1 === 0x0db8)) return true;
+    return false;
+  }
+  const v4 = parseIPv4(h);
+  if (v4) {
+    const [a, b, c] = v4;
+    return (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      a >= 224 ||
+      (a === 100 && b >= 64 && b <= 127) ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && (b === 168 || (b === 0 && (c === 0 || c === 2)))) ||
+      (a === 198 && (b === 18 || b === 19 || (b === 51 && c === 100))) ||
+      (a === 203 && b === 0 && c === 113)
+    );
+  }
+  // Reject single-label hostnames (e.g. "metadata", "redis") and malformed numeric-TLD literals.
+  if (!h.includes(".")) return true;
+  const lastLabel = h.slice(h.lastIndexOf(".") + 1);
+  if (/^(0[xX][0-9a-f]+|[0-9]+)$/.test(lastLabel)) return true;
+  return false;
+}
+
+export function assertSafeHttpUrl(rawUrl: string | URL, label = "URL", base?: URL): URL {
+  let u: URL;
+  try {
+    u = new URL(rawUrl, base);
+  } catch {
+    throw new Error(`Invalid ${label}`);
+  }
+  if (u.protocol !== "https:" && u.protocol !== "http:") {
+    throw new Error(`Unsupported ${label} protocol: ${u.protocol}`);
+  }
+  if (u.username || u.password) throw new Error(`${label} must not contain credentials`);
+  const host = u.hostname.toLowerCase().replace(/\.+$/, "");
+  if (isPrivateHost(host)) {
+    throw new Error(`Forbidden private or loopback ${label} host: ${host}`);
+  }
+  return u;
 }
 
 function assertSafeSourceUrl(sourceUrl: string | URL, base?: URL): URL {
-  let u: URL;
-  try {
-    u = new URL(sourceUrl, base);
-  } catch {
-    throw new Error("Invalid sourceUrl");
-  }
-  if (u.protocol !== "https:" && u.protocol !== "http:") {
-    throw new Error(`Unsupported sourceUrl protocol: ${u.protocol}`);
-  }
-  if (u.username || u.password) throw new Error("sourceUrl must not contain credentials");
-  const host = u.hostname.toLowerCase().replace(/\.$/, "");
-  if (isPrivateHost(host)) {
-    throw new Error(`Forbidden private or loopback sourceUrl host: ${host}`);
-  }
-  return u;
+  return assertSafeHttpUrl(sourceUrl, "sourceUrl", base);
 }
 
 async function readTextCapped(resp: Response, maxBytes: number): Promise<string> {
@@ -322,6 +429,9 @@ export async function ingestSpec(
   payload: RegisterPayload
 ): Promise<{ processed: ProcessedSpec; metadata: ApiMetadata; processedText: string }> {
   validateApiId(payload.apiId);
+  if (payload.sourceUrl) {
+    assertSafeSourceUrl(payload.sourceUrl);
+  }
 
   const source = payload.spec
     ? typeof payload.spec === "string"
